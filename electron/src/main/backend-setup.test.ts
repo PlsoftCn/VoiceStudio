@@ -716,7 +716,14 @@ it('shows a stalled download with its source host once in-flight bytes stop grow
   }
   expect(supervisor.status.setupProgress).toMatchObject({
     downloadHost: 'download-r2.pytorch.org',
+    totalBytes: 2 * 1024 ** 3,
   });
+  // The card and the setup log read this snapshot. Cache growth has to move
+  // the byte count; a piped uv wheel never prints a received/total line (#4836).
+  expect(supervisor.status.setupProgress?.downloadedBytes).toBeGreaterThan(0);
+  expect(
+    supervisor.status.logTail.some((line) => line.startsWith('Download progress: 0 KB')),
+  ).toBe(false);
   expect(supervisor.status.setupProgress?.stalled).toBeUndefined();
 
   await vi.advanceTimersByTimeAsync(48_000);
@@ -791,7 +798,9 @@ it('clean retry refuses an environment the Electron app does not own', async () 
   const supervisor = new BackendSupervisor();
   await supervisor.start();
   (supervisor as unknown as { runtimeProject: string }).runtimeProject = '/shared/tauri/project';
-  await expect(supervisor.cleanSetupRuntime()).rejects.toThrow('unowned');
+  await expect(supervisor.cleanSetupRuntime()).rejects.toMatchObject({
+    message: 'Runtime cleanup refused for an unowned environment',
+  });
   expect(mocks.rm).not.toHaveBeenCalled();
   await supervisor.shutdown();
 });
@@ -1270,6 +1279,7 @@ it('points the GGUF engine at the runtime packaged with this app version', () =>
 
   const { env } = managedBackendSpawnOptions(3900);
 
+  expect(env.OMNIVOICE_ASR_BIN_DIR).toBe(join('/opt', 'VoiceStudio', 'resources', 'tools', 'asr'));
   expect(env.OMNIVOICE_GGUF_BIN_DIR).toBe(join('/opt', 'VoiceStudio', 'resources', 'bin'));
   expect(bundledGgufBinPath()).toBe(env.OMNIVOICE_GGUF_BIN_DIR);
 });

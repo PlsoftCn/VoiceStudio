@@ -38,12 +38,14 @@ from urllib.parse import urljoin, urlparse
 from fastapi import APIRouter, HTTPException, Query, Depends
 from fastapi.responses import FileResponse
 
-from api.dependencies import require_admin
+from api.dependencies import require_admin, require_consumer_credential
 from core import archetypes
 from core.audio_validation import is_playable_wav, resolve_regular_file
 from core.config import DATA_DIR, VOICES_DIR
 from core.browser_guard import reject_cross_site_get
+from services.model_licenses import license_category
 
+from services.mlx_batch_broker import BrokerQueueFull
 logger = logging.getLogger("omnivoice.community")
 router = APIRouter()
 
@@ -192,6 +194,8 @@ def validate_item(raw: dict) -> Optional[dict]:
 
     facets = dict(raw_facets)
     if it["type"] == "preset":
+        if not isinstance(it.get("audio"), dict):
+            it.pop("audio", None)
         normalized = normalize_preset_instruct(it.get("instruct", ""))
         if normalized is None:
             return None  # unknown/conflicting tokens would crash synthesis
@@ -238,10 +242,20 @@ def validate_item(raw: dict) -> Optional[dict]:
     it["facets"] = facets
     # Credit fields are rendered and string-matched by every client; a remote
     # number or object here must not reach them as anything but absent.
+    declared = it.get("license")
+    truncated = isinstance(declared, str) and len(declared.strip()) > _MAX_CREDIT_CHARS
     for key in ("author", "license"):
         value = it.pop(key, None)
         if isinstance(value, str) and value.strip():
             it[key] = value.strip()[:_MAX_CREDIT_CHARS]
+    # Derive the badge locally. A manifest cannot supply its own classification.
+    # A truncated display label or missing operand might omit restrictions.
+    label = it.get("license", "")
+    # The two suffix signs in OpenRAIL++ belong to the ID, even in a list.
+    expression = re.sub(r"(?<![^\s;,+])openrail\+\+(?=\s|[;,+]|$)", "openrail", label, flags=re.I)
+    operands = re.split(r"[;,+]|(?<!\S)(?:and|or|with)(?!\S)", expression, flags=re.I)
+    complete = not truncated and not re.search(r"[()]", label) and all(part.strip() for part in operands)
+    it["license_category"] = license_category({"license": label}) if complete else "unknown"
     # ``added_at`` drives the gallery's "new" badge. It is remote text, so it
     # survives only as a real ISO date; anything else is dropped, not guessed.
     added_at = it.pop("added_at", None)
@@ -461,6 +475,8 @@ def community_items(
     languages = sorted({it["language"] for it in items if it.get("language")})
     members = packs[pack]["members"] if pack in packs else set()
 
+    needle = (q or "").strip().casefold()
+
     def keep(it: dict) -> bool:
         f = it.get("facets", {})
         if pack and (it.get("_source_repo"), it["id"]) not in members:
@@ -473,7 +489,13 @@ def community_items(
             return False
         if lang and it.get("language") != lang:
             return False
-        if q and q.lower() not in (it.get("name", "").lower()):
+        if needle and not any(
+            isinstance(value, str) and needle in value.casefold()
+            for value in (
+                it.get("name"), it.get("instruct"), (it.get("audio") or {}).get("ref_text"),
+                it.get("author"), it.get("language"),
+            )
+        ):
             return False
         return True
 
@@ -685,7 +707,10 @@ def _copy_atomic(source: Path, destination: Path) -> None:
         raise
 
 
-@router.get("/community/items/{item_id}/preview", dependencies=[Depends(reject_cross_site_get)])
+@router.get(
+    "/community/items/{item_id}/preview",
+    dependencies=[Depends(reject_cross_site_get), Depends(require_consumer_credential)],
+)
 async def community_preview(
     item_id: str,
     local: bool = Query(False, description="Bypass canonical gallery audio after decode failure"),
@@ -708,7 +733,8 @@ async def community_preview(
             path = await _render_preset_atomic(item, _preset_preview_path(item))
         else:
             path = await asyncio.to_thread(_cached_voice_audio, item)
-    except HTTPException:
+    except (HTTPException, BrokerQueueFull):
+        # BrokerQueueFull: the app-wide handler answers 429 + Retry-After.
         raise
     except Exception as exc:
         logger.warning("Community preview unavailable (%s)", type(exc).__name__)

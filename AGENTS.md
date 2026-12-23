@@ -75,9 +75,9 @@ licence/catalog data. CLA, identity and secret checks remain enabled.
 
 Separately opted-in automatic failure reports may replace the public events
 request with `/api/public/v1/app-events` on the sanctioned Supermetry hosts
-`https://app.supermetry.com` (unconfigured host default) or
-`https://app.voicestudio.sh` (the owner-configured packaged app intake, owner-set
-2026-11-16). App ID and write-only ingest key come only from
+`https://app.supermetry.com` (the default, and packaged builds since the owner's
+2026-12-23 change) or `https://app.voicestudio.sh` (the packaged app intake of
+0.6.0 to 0.6.3-beta.1, owner-set 2026-11-16). App ID and write-only ingest key come only from
 runtime environment or git-ignored build metadata. Release CI must use GitHub
 Actions Secrets for the app ID and ingest key, never public repository variables,
 and must not log their values; fork builds receive no upstream credentials.
@@ -86,6 +86,11 @@ explicit operator override, unset by default; any other production host must
 be recorded and approved by the owner. This changes no product analytics or
 collection permission. `diagnostics.sessionPings` is default off, requires the
 same separate consent, and is never enabled in release workflow defaults.
+
+## Generation controls
+
+- In Electron generation workspaces, keep Generate and Cancel at the bottom of the active workspace by default. Reuse `electron/src/renderer/src/components/synthesis-dock.tsx` beside a separately scrolling editor. Keep results and secondary controls above the actions, clear of the global player.
+- When adding or changing a generation layout, check the action position with short and overflowing content at desktop and narrow widths in `electron/tests/route-layout-smoke.mjs`.
 
 ## Shared select controls
 

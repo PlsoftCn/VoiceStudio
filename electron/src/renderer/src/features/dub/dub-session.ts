@@ -29,6 +29,7 @@ import { projectSession, type DubProject } from '../projects/project-format';
 import { DUB_DRAFT_KEY, restoreDubDraft } from './dub-draft';
 import { dubInputIssue, type DubInputIssue } from './dub-input-issue';
 import { toast } from 'sonner';
+import { announceSpeechReview } from '@/lib/speech-review';
 import { Store } from '@tanstack/store';
 import { useStore } from '@tanstack/react-store';
 import { apiJson, ApiError } from '@/lib/api/client';
@@ -194,6 +195,7 @@ export interface DubSession {
   instruct?: string;
   sourceLanguage?: string;
   numSpeakers?: number;
+  verifySpeech?: boolean;
   autoFitOverflow?: boolean;
   /** Immutable generated takes, independent of final-track publication. */
   speechPreviews?: Record<string, Record<string, { url: string; key: string }>>;
@@ -207,6 +209,8 @@ export interface DubSession {
     reason: string;
     language: string;
     revision: string;
+    /** Lines without their own source clip: segment id to its revision. */
+    lines?: Record<string, string>;
   };
   lastExport?: { path: string; savedAt: number };
   exportedRequestKeys?: Record<string, string>;
@@ -377,6 +381,7 @@ const unsubscribeDraft = dubSession.subscribe(() => {
     current.translationInstructions !== previousDraft.translationInstructions ||
     current.exportOptions !== previousDraft.exportOptions ||
     current.timingStrategy !== previousDraft.timingStrategy ||
+    current.verifySpeech !== previousDraft.verifySpeech ||
     current.autoFitOverflow !== previousDraft.autoFitOverflow ||
     current.generatedRequestKeys !== previousDraft.generatedRequestKeys ||
     current.publishedRevisionByLang !== previousDraft.publishedRevisionByLang ||
@@ -488,6 +493,7 @@ export const setDubProduction = (
   value: Pick<
     DubSession,
     | 'timingStrategy'
+    | 'verifySpeech'
     | 'autoFitOverflow'
     | 'voiceMatch'
     | 'narrationWanted'
@@ -1261,6 +1267,17 @@ const trimmedTextRange = (text: string, from: number, to: number) => {
   };
 };
 
+/**
+ * A resize sets a row's speed to `original_duration` over its new length (see
+ * commitMoveResize). A split or merge changes the length without a resize, so
+ * restate that baseline from the speed the row keeps. Otherwise the next
+ * resize divides the old row's length by the new one and replaces the speed.
+ */
+const rebaseResizeSpeed = (segment: DubSegment): DubSegment =>
+  segment.original_duration === undefined
+    ? segment
+    : { ...segment, original_duration: (segment.speed ?? 1) * (segment.end - segment.start) };
+
 export function splitDubSegment(id: string, cursorPosition: number) {
   const segments = dubSession.state.segments;
   const index = segments.findIndex((segment) => segment.id === id);
@@ -1308,7 +1325,12 @@ export function splitDubSegment(id: string, cursorPosition: number) {
       attributionAt(parts, rightRange.from),
     ) as DubSegment,
   );
-  commitSegmentEdit([...segments.slice(0, index), left, right, ...segments.slice(index + 1)]);
+  commitSegmentEdit([
+    ...segments.slice(0, index),
+    rebaseResizeSpeed(left),
+    rebaseResizeSpeed(right),
+    ...segments.slice(index + 1),
+  ]);
 }
 
 /** Merges two neighbours; returns the surviving row's id (the earlier one), or
@@ -1345,8 +1367,11 @@ export function mergeDubSegment(
     merge_parts: mergedParts(first, second),
     merge_parts_original: mergedOriginalParts(first, second),
   });
-  return commitSegmentEdit([...segments.slice(0, index), merged, ...segments.slice(index + 2)]) ===
-    false
+  return commitSegmentEdit([
+    ...segments.slice(0, index),
+    rebaseResizeSpeed(merged),
+    ...segments.slice(index + 2),
+  ]) === false
     ? undefined
     : first.id;
 }
@@ -1689,7 +1714,10 @@ function taskEvent(
         taskFailureKey(event),
         taskFailureCode(event),
       );
-    throw new Error(message);
+    // Request streams (transcription) say when the backend already reported it.
+    throw Object.assign(new Error(message), {
+      diagnosticHandled: event.diagnostic_handled === true,
+    });
   }
   return event.type === terminal;
 }
@@ -1922,6 +1950,7 @@ export async function uploadDub(
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -2016,6 +2045,7 @@ export async function ingestDubUrl(value: string, cookieFile?: File, fetchSubs =
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -2528,8 +2558,22 @@ async function watchGeneration(
     if (event.type !== 'error') return;
     const id = typeof event.segment_id === 'string' ? event.segment_id : undefined;
     const code = typeof event.error_code === 'string' ? event.error_code : 'dub_generation_failed';
+    const missingClips =
+      code === 'dub_source_slice_missing' && Array.isArray(event.issues)
+        ? (event.issues as Array<{ segment_id?: unknown }>).map((issue) => String(issue.segment_id))
+        : undefined;
     patch({
       lastGenerationError: {
+        ...(missingClips
+          ? {
+              lines: Object.fromEntries(
+                missingClips.map((line) => [
+                  line,
+                  dubErrorRevision(errorSnapshot, line, errorLanguage),
+                ]),
+              ),
+            }
+          : {}),
         segment_id: id,
         code,
         // The same actionable text a failed task shows: known codes, then the event's own words.
@@ -2563,6 +2607,7 @@ async function watchGeneration(
           });
       }
       if (event.type === 'done') {
+        announceSpeechReview(event.verification);
         patch({ lastGenerationError: undefined });
         const syncScores = Array.isArray(event.sync_scores) ? event.sync_scores : [];
         result = {
@@ -3109,6 +3154,7 @@ export function discardDubRecovery(): void {
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -3152,6 +3198,7 @@ export function resetDubSession(): boolean {
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -3294,6 +3341,8 @@ async function loadDubSubtitles(
     throw new Error(tr('languagePicker.chooseSupported'));
   const body = new FormData();
   body.set('file', file);
+  if (snapshot.jobId && importedTarget && !options?.translatedCaptions)
+    body.set('subtitles_in_target', 'true');
   if (!snapshot.jobId && (importedTarget || snapshot.sourceLanguage))
     body.set('source_lang', importedTarget || snapshot.sourceLanguage!);
   let path = snapshot.jobId

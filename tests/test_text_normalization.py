@@ -129,6 +129,9 @@ _CHANGE_CASES = [
     ("Portuguese", "custa R$ 1 250", "custa mil, duzentos e cinquenta reais"),
     ("Portuguese", "custa R$ 1\u00a0250,00", "custa mil, duzentos e cinquenta reais"),
     ("Portuguese", "custa R$ 1", "custa um real"),
+    ("Portuguese", "R$ 5 2024", "cinco reais dois mil e vinte e quatro"),
+    ("Portuguese", "R$ 5 250ml", "cinco reais 250ml"),
+    ("Portuguese", "R$ 5,00 100 unidades", "cinco reais cem unidades"),
     ("Portuguese", "custa R$ 1,00", "custa um real"),
     ("Portuguese", "apenas R$ 0,50", "apenas cinquenta centavos"),
     ("Portuguese", "apenas R$ 0,01", "apenas um centavo"),
@@ -202,6 +205,9 @@ _CHANGE_CASES = [
     # "انیس سو سپنس" OmniVoice produced from raw digits).
     ("Urdu", "سن 1956 میں 10 لوگ", "سن انیس سو چھپن میں دس لوگ"),
     ("Urdu", "عمر 55 سال", "عمر پچپن سال"),
+    ("Bengali", "২০২৬ সালে ১৫০ জন", "দুই হাজার ছাব্বিশ সালে একশো পঞ্চাশ জন"),
+    ("Bangla", "১৯৭১ সালের ১৬ই ডিসেম্বর", "উনিশশো একাত্তর সালের ষোলোই ডিসেম্বর"),
+    ("bn-BD", "3.5 কেজি, ৫০% ছাড়", "তিন দশমিক পাঁচ কেজি, পঞ্চাশ শতাংশ ছাড়"),
     ("Urdu", "قیمت 150 روپے", "قیمت ایک سو پچاس روپے"),
     ("Urdu", "سال 2026 میں", "سال دو ہزار چھبیس میں"),
     ("Urdu", "سال 2000 تک", "سال دو ہزار تک"),
@@ -260,6 +266,32 @@ _CHANGE_CASES = [
 @pytest.mark.parametrize("language,raw,expected", _CHANGE_CASES)
 def test_normalizes(language, raw, expected):
     assert normalize_text(raw, language) == expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        # Non-asterisk outputs match upstream main.
+        ("R$ 5 250ml", "cinco reais 250ml"),
+        ("R$ 5,00 100 unidades", "cinco reais cem unidades"),
+        ("R$ 5 250/ano", "cinco reais 250/ano"),
+        ("R$ 5 2024", "cinco reais dois mil e vinte e quatro"),
+        ("R$ 1 250", "mil, duzentos e cinquenta reais"),
+        # A complete grouped amount glued to an asterisk stays untouched.
+        ("R$ 1 250*3", "R$ 1 250*3"),
+        # ... with cents or more groups too, never just its first groups.
+        ("R$ 1 250,00*3", "R$ 1 250,00*3"),
+        ("R$ 1 250 300*3", "R$ 1 250 300*3"),
+        ("R$ 1 250 000*3", "R$ 1 250 000*3"),
+        ("R$ 1 250 000,00*3", "R$ 1 250 000,00*3"),
+        # An ungrouped amount does not take the next number as its group.
+        ("R$ 1250 300*3", "mil, duzentos e cinquenta reais 300*3"),
+    ],
+)
+def test_brl_currency_boundary_cases_are_idempotent(raw, expected):
+    first = normalize_text(raw, "Portuguese")
+    second = normalize_text(first, "Portuguese")
+    assert (first, second) == (expected, expected)
 
 
 @pytest.mark.parametrize(
@@ -416,6 +448,20 @@ _UNCHANGED_CASES = [
     ("English", "a lone * stays"),
     # Unspaced arithmetic keeps its multiplication signs
     (None, "2*3*4 and 10**2"),
+    # ... even where digits would verbalize. A number glued to a surviving
+    # `*` must stay as written: verbalizing it emits "<word>*<word>", which a
+    # second pass reads as intraword emphasis and strips ("two*three*four" ->
+    # "twothreefour"), breaking the idempotency contract the module docstring
+    # promises. Same glued-expressions-stay-unchanged rule as "1/2", "3-5".
+    ("English", "2*3*4 and 10**2"),
+    ("English", "The answer is 2*3*4."),
+    ("English", "a 3rd*place finish"),
+    ("English", "50%* growth"),
+    ("English", "pay $5*3"),
+    ("English", "12:30* midnight"),
+    ("Portuguese", "2*1:01*3"),
+    ("Portuguese", "2*R$ 5"),
+    ("Portuguese", "R$ 1 250*3"),
     ("English", "[**bold**] markers inside brackets stay untouched"),
     # Plain text is byte-identical
     ("English", "The quick brown fox jumps."),

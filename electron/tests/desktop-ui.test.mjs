@@ -229,22 +229,19 @@ test('closing the dictation shortcut recorder releases keyboard navigation', asy
 test('routes: every route renders', async (t) => {
   await withApp(t, {}, async ({ page, backend }) => {
     const crashed = [];
+    const accountAvailable = await page.evaluate(async () => (await window.voicestudio.account.get()).available);
     for (const route of ROUTES) {
       await page.evaluate((path) => {
         location.hash = '#' + path;
       }, route);
-      // A route may redirect (e.g. /settings -> /settings/general), so accept any hash that
-      // still sits under the requested path.
-      await page
-        .waitForFunction((path) => location.hash.startsWith('#' + path), route, { timeout: 5000 })
-        .catch(async () => {
-          assert.fail(
-            `Route ${route} settled on hash "${await page.evaluate(() => location.hash)}"`,
-          );
-        });
-      // A crashed route replaces the shell with the error boundary's alert.
-      await page.locator('main, [role=alert]').first().waitFor();
-      if (await page.getByText('This tab hit a snag.', { exact: true }).count()) {
+      // Disabled cloud accounts redirect to General, outside the requested path.
+      const expected = route === '/settings/account' && !accountAvailable ? '/settings/general' : route;
+      const selector = route === '/settings'
+        ? '[data-workspace-route^="/settings/"]'
+        : `[data-workspace-route="${expected}"]`;
+      const crashedView = page.getByText('This tab hit a snag.', { exact: true });
+      await page.locator(`${selector} [data-slot=workspace-content]:visible`).or(crashedView).first().waitFor();
+      if (await crashedView.isVisible()) {
         crashed.push(route);
         // The boundary outlives route changes; reload so later routes are judged on their own.
         await page.reload();
@@ -445,9 +442,16 @@ test('runtime install status bursts keep the renderer and lifecycle usable', asy
     const installClock = page
       .locator('section')
       .filter({ has: page.getByRole('button', { name: 'Cancel', exact: true }) })
-      .getByText(/^\d+s elapsed$/);
+      .getByText(/^Elapsed(?: \d+[hms])+$/);
     await installClock.waitFor();
-    assert.ok(parseInt(await installClock.innerText(), 10) >= installing.elapsedMs / 1000);
+    const shown = Object.fromEntries(
+      [...(await installClock.innerText()).matchAll(/(\d+)([hms])/g)].map(([, n, unit]) => [
+        unit,
+        +n,
+      ]),
+    );
+    const seconds = (shown.h ?? 0) * 3600 + (shown.m ?? 0) * 60 + (shown.s ?? 0);
+    assert.ok(seconds >= installing.elapsedMs / 1000, `${seconds}s shown`);
     await app.evaluate(async ({ BrowserWindow }, initial) => {
       const contents = BrowserWindow.getAllWindows()[0].webContents;
       for (let i = 0; i < 4000; i += 1) {
@@ -473,7 +477,7 @@ test('runtime install status bursts keep the renderer and lifecycle usable', asy
     // burst's 80s+ install clock was replaced instead of carried over.
     await page
       .getByTestId('backend-status-pill')
-      .getByText(/^([1-9]|[1-7]\d)s elapsed$/)
+      .getByText(/^Elapsed (?:[1-9]s|[1-5]\ds|1m(?: 1?\ds)?)$/)
       .waitFor();
     await send({ ...ready, stage: 'crashed', message: 'Fixture process exited', exitCode: 1 });
     await page.locator('[data-testid="backend-status-pill"][data-state="failed"]').waitFor();

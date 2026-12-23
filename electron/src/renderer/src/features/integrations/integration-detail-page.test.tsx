@@ -70,6 +70,9 @@ it('exports the n8n workflow only on request and handles canceled saves', async 
   render(<IntegrationDetailPage />);
   expect(screen.getByText(/Import this workflow into n8n/)).toBeInTheDocument();
   const preview = screen.getByRole('button', { name: 'n8n workflow' });
+  expect(preview).toHaveAttribute('aria-expanded', 'true');
+  expect(screen.getByRole('group', { name: 'n8n workflow' })).toHaveTextContent('manualTrigger');
+  fireEvent.click(preview);
   expect(preview).toHaveAttribute('aria-expanded', 'false');
   expect(screen.queryByRole('group', { name: 'n8n workflow' })).toBeNull();
   fireEvent.click(preview);
@@ -162,7 +165,7 @@ it('gives every working integration its own tagline and exactly one docs link', 
     expect(tagline, slug).not.toBe('');
     expect(tagline, slug).not.toBe(setup.taglineKey);
     taglines.add(setup.taglineKey);
-    const docs = screen.getAllByRole('link', { name: 'Learn more' });
+    const docs = screen.getAllByRole('link', { name: `Learn more · ${new URL(setup.docs).hostname}` });
     expect(docs, slug).toHaveLength(1);
     expect(docs[0]).toHaveAttribute('href', setup.docs);
     unmount();
@@ -188,4 +191,24 @@ it('lays out setup beside a rail inside a full-width scroller', () => {
   expect(within(rail as HTMLElement).getByRole('heading', { name: 'Website' })).toBeVisible();
   const main = n8n.querySelector('.integration-detail-main')!;
   expect(within(main as HTMLElement).getByRole('heading', { name: 'Set up n8n' })).toBeVisible();
+});
+
+it.each([
+  ['Win32', 'run-powershell', 'run'],
+  ['MacIntel', 'run', 'run-powershell'],
+  ['Linux', 'run', 'run-powershell'],
+])('shows the matching Docker command first on %s and keeps alternatives available', (platform, first, other) => {
+  const spy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+  try {
+    route.slug = 'docker';
+    const { container } = render(<IntegrationDetailPage />);
+    expect(container.querySelector('pre')?.id).toBe('code-' + first);
+    expect(container.querySelector('#setup-' + first)?.closest('section')).toHaveTextContent(
+      en.integrationCatalog.dockerHint,
+    );
+    expect(container.querySelector('details #code-' + other)).toBeInTheDocument();
+    expect(container.querySelector('details #code-compose')).toBeInTheDocument();
+  } finally {
+    spy.mockRestore();
+  }
 });

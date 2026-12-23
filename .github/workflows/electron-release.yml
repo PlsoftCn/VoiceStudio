@@ -355,7 +355,7 @@ jobs:
       - name: Sign the Windows installer with SignPath
         if: env.SIGNPATH_ENABLED == 'true'
         timeout-minutes: 70
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -500,7 +500,7 @@ jobs:
           path: electron/release-signing/signing-*.json
       - name: Bundled native code must run on the Snap base (glibc <= 2.35)
         if: matrix.platform == 'linux'
-        run: python3 scripts/check_glibc_floor.py electron/release/linux-unpacked/resources/native
+        run: python3 scripts/check_glibc_floor.py electron/release/linux-unpacked/resources/native electron/release/linux-unpacked/resources/bin
       - name: Packaged startup smoke test
         working-directory: electron
         run: |

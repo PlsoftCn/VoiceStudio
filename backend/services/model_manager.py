@@ -97,6 +97,8 @@ def _lazy_omnivoice():
 
 
 from core.config import IDLE_TIMEOUT_SECONDS, CPU_POOL_WORKERS
+from services import hub_kernels
+from services import windows_load_retry
 from core.generate_budget import (
     automatic_cpu_ceiling_s,
     cpu_auto_budget_s,
@@ -162,8 +164,34 @@ class _GuardedCpuPool(ThreadPoolExecutor):
         return super().submit(_guard_stopiteration(fn), *args, **kwargs)
 
 
+class _RvcPool(_GuardedCpuPool):
+    """Never queue audio behind a busy engine, even after a caller times out."""
+
+    def __init__(self):
+        super().__init__(max_workers=1, thread_name_prefix="rvc")
+        self._slot = threading.Lock()
+
+    def submit(self, fn, /, *args, **kwargs):
+        # Cancelling a queued Future leaves its closure (and all the samples)
+        # in ThreadPoolExecutor's queue until the stalled worker returns.
+        if not self._slot.acquire(blocking=False):
+            raise GpuPoolBusyError("RVC is still processing another recording.")
+        try:
+            job = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self._slot.release()
+            raise
+        # Only the underlying worker's completion or a pre-start cancellation
+        # frees the slot. Cancelling an asyncio waiter cannot release it.
+        job.add_done_callback(lambda _: self._slot.release())
+        return job
+
+
 _gpu_pool_singleton: "_ResilientGpuPool | None" = None
 _cpu_pool = _GuardedCpuPool(max_workers=CPU_POOL_WORKERS)
+# One mutable CPU engine serves singing and dubbing. A stalled conversion
+# must never occupy a worker needed for transcription in either shared pool.
+_rvc_pool = _RvcPool()
 
 
 def _workers_for_free_vram(free_gb: float) -> int:
@@ -603,6 +631,8 @@ class GpuPoolBusyError(TimeoutError):
     and scripted clients can back off instead of hammering a busy backend.
     """
 
+    diagnostic_expected = True  # saturation, not a fault
+
     def __init__(self, message: str, *, retry_after: float = 30.0):
         super().__init__(message)
         self.retry_after = max(1, int(round(retry_after)))
@@ -957,6 +987,9 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
         # First thing the worker does: tell the awaiting coroutine the
         # execution clock may start. call_soon_threadsafe is the only
         # loop-safe way to touch an asyncio primitive from a pool thread.
+        # Work outside a guarded job reports progress too and never clears it, so
+        # drop what this ident inherited before the waiter can read it.
+        _MODEL_LOAD_ACTIVITY.pop(threading.get_ident(), None)
         _ident_box["ident"] = threading.get_ident()
         _EXECUTION_CLOCK_PAUSES[threading.get_ident()] = [0.0, None]
         # Job-scoped, not thread-scoped: a later job reusing this worker must
@@ -1016,10 +1049,11 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
     finally:
         waiter.cancel()
 
-    if not done:
-        # Never picked up: cancel it out of the queue (a not-yet-started
-        # concurrent future cancels cleanly) and report saturation, NOT a
-        # too-heavy job.
+    # The worker can claim the job just as the queue timer expires, before
+    # the loop receives started.set(). Only successful cancellation proves
+    # it never ran. Otherwise keep watching this job under its execution
+    # budget instead of telling the caller it is safe to submit a duplicate.
+    if not done and concurrent_fut.cancel():
         _abandon()
         fut.add_done_callback(_swallow_abandoned)
         stats = gpu_pool_stats(ex)
@@ -1081,6 +1115,11 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
                 # minutes apart on slow hardware).
                 _beat = _MODEL_LOAD_ACTIVITY.get(_ident_box.get("ident"))
                 _last, _grace = _beat if _beat else (None, 0.0)
+                # Patches arrive much more frequently than complete text chunks.
+                patch = cancellation.last_patch
+                patch_grace = min(30.0, GENERATE_PROGRESS_GRACE_S)
+                if patch is not None and (_last is None or patch + patch_grace > _last + _grace):
+                    _last, _grace = patch, patch_grace
                 if (_last is None
                         or _now - _last > _grace
                         or _now >= _hard):
@@ -1117,6 +1156,14 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
         fut.add_done_callback(_swallow_abandoned)
         raise
     except _ExecutionDeadlineExceeded as timeout_exc:
+        delegate = cancellation.delegate_ident
+        if delegate is not None:
+            try:
+                from core.failure import sanitize
+                logger.warning("%s inference worker stack at timeout:\n%s",
+                               _log_safe(what), sanitize(_thread_stack_text(delegate)))
+            except Exception:  # Never expose raw paths or interfere with cancellation.
+                logger.warning("Could not capture sanitized inference worker stack")
         # Parity with the old wait_for semantics: cancel the asyncio wrapper;
         # the worker thread keeps going regardless. Consume whatever it
         # eventually produces.
@@ -1156,6 +1203,11 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
                 "loading the model, and that load cannot be interrupted. Restart "
                 "the backend (Settings → Logs → Restart backend), then try again."
             ) from timeout_exc
+        if delegate is not None:
+            raise GpuJobTimeoutError(
+                f"{what} exceeded its time budget while waiting for the inference worker. "
+                "The worker may still be finishing. Wait before retrying or reduce the sampling steps."
+            ) from timeout_exc
         raise GpuJobTimeoutError(
             _timeout_guidance(
                 what, timeout, min_vram_gb,
@@ -1163,6 +1215,7 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
                 # thread was computing, not wedged (#4705).
                 wedged=(_stack_shows_a_wedge(_own_stack if _job_ident is not None else stacks)
                         and _job_ident not in _COMPILE_THREAD_DELEGATES),
+                stopped=cancellation.stops_child,
             )
         ) from timeout_exc
 
@@ -1340,17 +1393,33 @@ def _stack_shows_a_wedge(stacks: "str | None") -> bool:
     """
     if not stacks:
         return False
-    deepest = None
+    frames = []
     for line in str(stacks).splitlines():
+        if line.startswith("--- "):
+            frames = []
+            continue
         m = _FRAME_HEAD.match(line)
         if m:
-            deepest = m
-    if deepest is None:
+            frames.append(m)
+    if not frames:
         return False
-    func = deepest.group("func")
-    if func not in _WEDGE_FUNCTIONS:
+    deepest = frames[-1]
+    if deepest.group("func") not in _WEDGE_FUNCTIONS:
         return False
-    path = deepest.group("file").replace("\\", "/")
+    if not _in_wedge_stdlib_file(deepest):
+        return False
+    # #4803: subprocess.communicate() joins its pipe-reader threads on Windows,
+    # so a worker waiting on a running child process also ends in a thread
+    # join. The child is the one computing; that is not a wedge.
+    for frame in reversed(frames):
+        if not _in_wedge_stdlib_file(frame):
+            path = frame.group("file").replace("\\", "/")
+            return not path.endswith("/subprocess.py")
+    return True
+
+
+def _in_wedge_stdlib_file(frame) -> bool:
+    path = frame.group("file").replace("\\", "/")
     return any(
         path.endswith(tail.replace("\\", "/")) for tail in _WEDGE_STDLIB_FILES
     )
@@ -1358,6 +1427,7 @@ def _stack_shows_a_wedge(stacks: "str | None") -> bool:
 
 def _timeout_guidance(
     what: str, timeout: float, min_vram_gb: float = 0.0, *, wedged: bool = False,
+    stopped: bool = False,
 ) -> str:
     """Device-aware timeout message (#896): a CPU-only host must never be told
     to "set the engine to CPU" or blamed on VRAM — on CPU the job is simply
@@ -1398,7 +1468,12 @@ def _timeout_guidance(
     common = (
         f"{what} ran for more than {timeout:.0f}s of actual compute time and "
         "was abandoned — the backend is running, but this job was too heavy "
-        "for the available compute. The abandoned job cannot be killed: it "
+        "for the available compute. "
+    ) + (
+        # The render ran in its own process, which cancelling ends (#4803).
+        "Its engine process is being stopped, so you can retry in a moment; "
+        if stopped else
+        "The abandoned job cannot be killed: it "
         "keeps running and keeps holding the device until it finishes on its "
         "own, so an immediate retry competes with it. Wait for the current "
         "job to drain (or restart the backend) before retrying; "
@@ -2946,13 +3021,25 @@ def _load_model_sync():
             logger.info("PyTorch Whisper preload skipped; ASR will load on demand.")
         _preflight_truncated_weights(checkpoint)
 
-        def _load():
-            return VoiceStudio.from_pretrained(
+        def _load_once():
+            # A retry waits first, and shutdown may have begun meanwhile.
+            if _shutting_down.is_set():
+                raise ModelLoadInterruptedByShutdown("model load skipped: backend shutting down")
+            loaded = VoiceStudio.from_pretrained(
                 checkpoint, device_map=device,
                 dtype=getattr(torch, tts_dtype_name(device)), load_asr=False,
                 tokenizer_fallback_guard=_guard_tokenizer_fallback,
                 **load_options,
             )
+            hub_kernels.bind(loaded)  # no-op without USE_HUB_KERNELS=1
+            return loaded
+
+        def _reclaim_for_retry(exc: BaseException) -> None:
+            release_after_oom(exc)  # drops the failed attempt's partial weights
+            _release_idle_tts_memory("load")
+
+        def _load():
+            return windows_load_retry.load_with_retry(_load_once, reclaim=_reclaim_for_retry)
 
         def _recover_corrupt_weights(exc: BaseException):
             """Re-fetch weights that are on disk but unparseable (#1406).
@@ -3007,6 +3094,8 @@ def _load_model_sync():
             _set_loading("loading_weights", f"Loading TTS weights on {device}…")
             try:
                 return _load()
+            except ModelLoadInterruptedByShutdown:
+                raise  # its context is the damaged file, which is not why it stopped
             except Exception as exc2:
                 if not _is_corrupt_weights_error(exc2):
                     raise
@@ -3856,7 +3945,9 @@ async def preload_model():
     try:
         from services.tts_backend import active_backend_id
 
-        if active_backend_id() != "omnivoice":
+        from services.omnivoice_runner import effective_engine_id
+
+        if effective_engine_id(active_backend_id()) != "omnivoice":
             logger.info("Native TTS preload skipped: another TTS engine is selected.")
             return
     except Exception:  # noqa: BLE001 -- optional warm-up must not guess an engine
@@ -4953,9 +5044,12 @@ def _relocate_shared_model(m, device: str) -> None:
     caller holds exclusive placement. Raises on a failed move."""
     if str(device).split(":", 1)[0] == "cpu":
         _suspend_flashinfer(m)
+    if str(device).split(":", 1)[0] != "cuda":
+        hub_kernels.release(m)  # plain layers before the weights leave CUDA
     m.to(device)
     free_vram()
     if str(device).split(":", 1)[0] == "cuda":
+        hub_kernels.bind(m)
         _resume_flashinfer(m)
 
 
@@ -5354,6 +5448,7 @@ def _local_route_is_cpu(engine_id: "str | None" = None) -> bool:
         from services.engine_routing import runtime_compute_profile
         from services.tts_backend import active_backend_id, get_backend_class
 
+        # runner-agnostic on purpose: advisory device lookup; generation routes map it with effective_engine_id().
         cls = get_backend_class(engine_id or active_backend_id())
         profile = runtime_compute_profile(cls, caps)
         family = profile["effective_device"]

@@ -15,10 +15,48 @@ speed, duration and cleanup; technical model controls are collapsed under
 **Advanced model tuning** with plain-language names and guidance.
 
 Both popover headers have a **Reset to defaults** icon. Audio quality resets
-WAV precision, sampling steps and mastering; Voice controls resets speed,
+WAV precision, sampling steps, speech review and mastering; Voice controls resets speed,
 duration, cleanup and advanced model tuning. Each reset preserves the other
 panel's settings, script, language and selected voice. Audio-quality reset is
 disabled while generation is running. Existing audio files are never modified.
+
+## Check a generated take
+
+Turn on **Retake mismatched lines once** in Audio quality for whole-file
+generation. VoiceStudio checks each spoken chunk before joining and mastering.
+Review compares spoken words with the original terms behind pronunciation
+dictionary entries and ignores performance cues like `[laughs]`. If a raw
+phoneme sequence has no known spelling, review skips the word comparison for
+that chunk and can still check the audio.
+Clones with a reference clip can get one extra attempt per mismatch. Without
+a clip, the result is scored only, so a new seed cannot change a designed voice.
+Streaming previews do not support this option. The completion notice reports
+the score, the number of voice comparisons and any replacements or skips.
+
+This uses the installed local speech recognizer and takes extra time. Enabling
+review allows a larger, bounded compute budget for both synthesis attempts and
+their checks, including on slower CPU hosts. Ordinary generation keeps its
+usual execution budget. Missing
+recognition skips transcription and automatic replacements; local acoustic checks can still flag passages. No models are downloaded by this check. For voice
+comparison, install and accept the pyannote speaker identification bundle and
+use a reference with at least two seconds of active speech. The local WeSpeaker
+encoder compares up to six seconds of active reference audio against successive
+six-second windows throughout each generated passage. Voice coverage of 0/3 means none of three checked passages could be
+compared. Speaker vectors stay in memory for the render. A low similarity is
+a listening cue, never proof of a speaker's identity.
+
+The score averages the retained passages that completed recognition. Each starts
+at 100 and loses up to 60 points in proportion to word errors, 35 for low voice
+similarity, 30 for repeated clipping, 20 for internal silence of at least two
+seconds and 10 for a detected pitch shift. Invalid samples score zero. Missing
+speaker comparisons incur no penalty. These weights are heuristics. A score of
+100 only means the available checks found no problems.
+
+An automatic replacement needs a nonempty transcript with no additional word
+errors, a corrected issue or fewer word errors, and no detected acoustic issues.
+If the original had a voice comparison, the new one must also have one and
+cannot drop more than 0.05 in cosine similarity. Intentional gaps between
+passages are excluded. Pitch alone never triggers a retry.
 
 ## Normal to maximum export precision
 
@@ -60,17 +98,19 @@ After each take the app remembers, on this computer only, the script length,
 audio length, render time and refinement used, per engine and device. Nothing
 is sent anywhere. From those measurements it estimates the next take. When the
 estimate is at least 45 seconds, or at least 15 seconds and three times longer
-than the audio, a note by **Generate** shows the expected time and a faster
-option, for example "About 2 min at best quality · Faster: about 40 s ·
-Refinement 32 → 16". The same note follows a take that was that slow.
+than the audio, a clock and lightning bolt below **Generate** compare the current
+and faster render times. After a slow take, the first time is the measured
+duration. Open the chevron beside **Use faster settings** to compare render times
+with proportional bars and see how much refinement would change.
 
 The faster option halves refinement (32 → 16 → 8; Supertonic-3 12 → 6 → 5) and
 picks the mildest step that ends the slow wait, using the measured scaling of
 your own renders. It is offered only when it saves at least a quarter of the
 time and five seconds. Volume balancing, cleanup and export format are never
-lowered. Settings change only when you click **Use faster settings**; **Keep
-best quality** hides the note for this session and **Don't ask again** turns it
-off for that engine. Takes that waited for a model to load are not measured.
+lowered. **Use faster settings** (**Faster** in narrow panels) applies the
+change. **×** keeps the current settings and hides the suggestion for this
+session. **Don't ask again** in the chevron menu turns it off for that engine.
+Takes that waited for a model to load are not measured.
 Resetting UI preferences (Reset & remove) clears the measurements and the
 don't-ask choices.
 

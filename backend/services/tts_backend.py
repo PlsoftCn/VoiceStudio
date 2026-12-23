@@ -28,6 +28,7 @@ import contextlib
 import threading
 import uuid
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -37,6 +38,7 @@ import torch
 
 from services.instruct_safety import tag_safe_instruct
 from services.expression import COSYVOICE_INLINE_TAGS, COSYVOICE_LANGUAGE_CODES, OMNIVOICE_INLINE_TAGS, expression_caps
+from services.pronunciation import OMNIVOICE_PHONEME_FORMATS
 
 logger = logging.getLogger("omnivoice.tts")
 
@@ -209,6 +211,90 @@ class TTSInputError(ValueError):
     /v1/audio/speech maps it to 400 explicitly (#1173 class — these used to
     surface as opaque 500s like "need at least one array to concatenate")."""
 
+    diagnostic_expected = True
+
+
+class TTSReferenceFault(TTSInputError):
+    """Reading the reference failed in a way the user's input does not explain."""
+
+    diagnostic_expected = False
+
+
+def reference_error(message: str, cause: BaseException) -> TTSInputError:
+    """A missing or invalid reference is expected; any other I/O error is a fault."""
+    absent = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+    fault = isinstance(cause, OSError) and not isinstance(cause, absent)
+    return (TTSReferenceFault if fault else TTSInputError)(message)
+
+
+def _speech_rate(value) -> float:
+    import math
+
+    if value is None:
+        return 1.0
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        raise TTSInputError(f"speed must be a number, got {value!r}.") from None
+    if not math.isfinite(rate) or rate <= 0:
+        raise TTSInputError(f"speed must be a positive number, got {value!r}.")
+    return rate
+
+
+def _apply_speed(audio: "torch.Tensor", sample_rate: int, rate: float) -> "torch.Tensor":
+    """Stretch a (1, n) take by ``rate`` (>1 faster) with ffmpeg ``atempo``."""
+    if rate == 1.0:
+        return audio
+
+    import subprocess
+
+    import numpy as np
+    import torch
+
+    from services.ffmpeg_utils import _atempo_chain, find_ffmpeg, local_inputs_only
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("Speech speed control needs ffmpeg, which could not be found.")
+    pcm = audio.detach().cpu().to(torch.float32).numpy().reshape(-1).astype(np.float32, copy=False)
+    from services.inference_cancellation import current_cancellation
+
+    cmd = local_inputs_only(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "f32le", "-ar", str(sample_rate),
+         "-ac", "1", "-i", "pipe:0", "-af", _atempo_chain(rate), "-f", "f32le", "-ar", str(sample_rate),
+         "-ac", "1", "pipe:1"],
+        tool="ffmpeg",
+    )
+    scope = current_cancellation()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        # Windows can block on a pipe write inside communicate. Keep cancellation
+        # independent of the I/O thread and let the Popen context reap the child.
+        finished = threading.Event()
+
+        def watch_cancel():
+            while not finished.wait(0.05):
+                if scope.cancelled.is_set():
+                    proc.kill()
+                    return
+
+        watcher = threading.Thread(target=watch_cancel) if scope is not None else None
+        try:
+            if watcher:
+                watcher.start()
+            stdout, stderr = proc.communicate(input=pcm.tobytes(), timeout=120)
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            finished.set()
+            if watcher and watcher.ident is not None:
+                watcher.join()
+    if scope is not None and scope.cancelled.is_set():
+        raise RuntimeError("Caramel-2 inference cancelled")
+    if proc.returncode != 0 or not stdout:
+        raise RuntimeError("Speech speed adjustment failed: " + stderr.decode(errors="replace")[:200])
+    return torch.from_numpy(np.frombuffer(stdout, dtype=np.float32).copy()).reshape(1, -1)
+
 
 def declared_language_code(code: Optional[str], declared) -> Optional[str]:
     """The declared code an engine speaks a normalized request ``code`` as.
@@ -317,10 +403,20 @@ class TTSBackend(ABC):
     #: words; Insert menus offer only these. Declare only verified tags.
     inline_tags: tuple[str, ...] = ()
 
+    #: Phoneme notations (e.g. ``("cmu",)``) that pronunciation lowering can
+    #: emit as inline markup for this engine. Empty tuple = respellings only.
+    phoneme_formats: tuple[str, ...] = ()
+
     #: Whether ``instruct`` steers the *delivery* of a cloned voice ("sound
     #: scared") rather than only designing a new one (#3422). True for
     #: CosyVoice's instruct2 and VoxCPM2's controllable cloning.
     instruct_directs_delivery: bool = False
+
+    #: Whether the engine accepts a non-default ``speed``, which the
+    #: ``[slow]``/``[fast]``/``[emphasis]`` markup passes per span. False for
+    #: an engine that refuses those spans (Qwen3-TTS on CUDA). Reported in
+    #: ``/v1/audio/capabilities`` so a client can warn before sending (#4693).
+    honours_speed: bool = True
 
     def ensure_ready(self) -> None:
         """Load model weights now (blocking), so callers can separate the
@@ -1892,6 +1988,7 @@ class OmniVoiceBackend(TTSBackend):
     display_name = "VoiceStudio (k2-fsa/OmniVoice, 600+ languages)"
     instruct_vocabulary = "tags"
     inline_tags = OMNIVOICE_INLINE_TAGS
+    phoneme_formats = OMNIVOICE_PHONEME_FORMATS
     supports_voice_design = True
     # The model draws from a per-request generator, so a seed reproduces a take.
     supports_generation_seed = True
@@ -2537,6 +2634,7 @@ class MossTTSNanoBackend(TTSBackend):
     """
 
     id = "moss-tts-nano"
+    honours_speed = False
     display_name = "MOSS-TTS-Nano (20 langs, CPU realtime, 48 kHz)"
     supports_voice_design = False  # strictly reference-cloning
     # generate() forwards text + prompt_audio_path only (#3654).
@@ -2640,6 +2738,158 @@ class MossTTSNanoBackend(TTSBackend):
             # treats TTS output as mono per segment). Cheap mean-channel mix.
             wav = wav.mean(dim=0, keepdim=True)
         return wav
+
+
+class Caramel2Backend(TTSBackend):
+    """Cloudy's two English presets, with local MLX or PyTorch inference."""
+
+    id = "caramel-2"
+    display_name = "Caramel-2"
+    gpu_self_test_policy = "forceable"  # model_manager.get_best_device()
+    gpu_compat = ("cuda", "rocm", "mps", "cpu")
+    supports_cloning = False
+    supports_voice_design = False
+    supports_num_step = True
+    num_step_range = (2, 64)
+    inline_tags = ("<p:200>", "<p:500>", "<p:900>")
+    emotion_presets = ("normal", "thinking", "happy", "excited", "serious", "shout")
+    supports_guidance_scale = False
+    supports_generation_seed = True
+    PRESET_VOICES = ["caramel-2-female", "caramel-2-male"]
+    DEFAULT_VOICE = PRESET_VOICES[0]
+    catalogue_language_codes = ("en",)
+    _DEFAULT_SAMPLE_RATE = 48000
+
+    def __init__(self):
+        self._model = None
+        self._generation_lock = threading.RLock()
+
+    @classmethod
+    def is_available(cls) -> tuple[bool, str]:
+        from importlib.util import find_spec
+
+        for package in ("safetensors", "tokenizers", "scipy"):
+            if find_spec(package) is None:
+                return False, f"Missing package: {package}"
+        return True, "ready"
+
+    @property
+    def sample_rate(self) -> int:
+        return self._DEFAULT_SAMPLE_RATE
+
+    @property
+    def supported_languages(self) -> list[str]:
+        return list(self.catalogue_language_codes)
+
+    def _ensure_loaded(self):
+        # The GPU gateway may prewarm independently of generate/stream_audio.
+        with engine_in_use(self, yield_to_native=True), self._generation_lock:
+            self._load_locked()
+
+    @staticmethod
+    def _check_cancelled():
+        from services.inference_cancellation import current_cancellation
+
+        scope = current_cancellation()
+        if scope is not None and scope.cancelled.is_set():
+            raise RuntimeError("Caramel-2 inference cancelled")
+
+    def _load_locked(self):
+        self._check_cancelled()
+        if self._model is not None:
+            return
+        from pathlib import Path
+
+        required = ("config.json", "tokenizer.json", "model.safetensors",
+                    "voices.safetensors", "vocoder.safetensors")
+        root = Path(_installed_tts_snapshot("naklecha/caramel-2", required))
+        if not all((root / name).is_file() for name in required):
+            raise RuntimeError("Incomplete Caramel-2 download. Repair it in the Model Catalogue.")
+
+        from services.caramel2 import CaramelEngine
+        from services.model_manager import get_best_device
+
+        device = str(get_best_device())
+        if device == "mps":
+            from core.device_caps import mlx_supported
+
+            if mlx_supported()[0]:
+                try:
+                    from services.caramel2 import MetalWorker
+                    from services.caramel2.mlx_engine import CaramelEngine as MLXEngine
+
+                    self._model = MetalWorker(MLXEngine, root)
+                    return
+                except (ImportError, OSError, RuntimeError) as exc:
+                    self._check_cancelled()
+                    logger.warning("Caramel-2 MLX unavailable (%s), using PyTorch MPS", type(exc).__name__)
+        if device not in ("cuda", "mps"):
+            device = "cpu"
+        dtype = "bf16" if device == "cuda" and torch.cuda.is_bf16_supported() else "fp32"
+        self._model = CaramelEngine(root, device=device, dtype_name=dtype)
+
+    @classmethod
+    def _inputs(cls, text, kw):
+        import textwrap
+        from services.caramel2 import PAUSE_RE
+
+        if not any(c.isalnum() for c in PAUSE_RE.sub("", text)):
+            raise TTSInputError("Caramel-2 requires at least one word.")
+        voice = kw.get("voice") or cls.DEFAULT_VOICE
+        if voice not in cls.PRESET_VOICES or kw.get("ref_audio") is not None or kw.get("ref_text"):
+            raise TTSInputError("Caramel-2 requires a built-in preset voice.")
+        seed = kw.get("seed")
+        tone = kw.get("tone", "normal")
+        if tone not in cls.emotion_presets:
+            raise TTSInputError(f"Unknown Caramel-2 tone: {tone}")
+        # Keep a pause attached to surrounding words atomic at chunk boundaries.
+        spaced = " ".join(PAUSE_RE.sub(r" \1 ", text).split())
+        chunks = textwrap.wrap(spaced, width=240, break_on_hyphens=False)
+        return chunks, voice, 697 if seed is None else seed, tone
+
+    def can_stream(self, **kw):
+        return kw.get("speed", 1.0) == 1.0
+
+    def stream_audio(self, text, **kw):
+        self._check_language(kw.get("language"))
+        chunks, voice, seed, tone = self._inputs(text, kw)
+        steps = kw.get("num_step", 7)
+        if steps not in range(2, 65):
+            raise TTSInputError("Caramel-2 requires 2 to 64 steps.")
+        with self._generation_lock:
+            self._load_locked()
+            # Keep the same model for the entire stream, even across a manual unload.
+            model = self._model
+            for chunk in chunks:
+                self._check_cancelled()
+                for audio in model.stream(chunk, voice, seed, tone, steps):
+                    yield torch.from_numpy(audio).view(1, -1)
+
+    def generate(self, text: str, **kw) -> torch.Tensor:
+        from services.caramel2 import SCHEDULES
+
+        self._check_language(kw.get("language"))
+        chunks, voice, seed, tone = self._inputs(text, kw)
+        rate = _speech_rate(kw.get("speed"))
+        if not 0.25 <= rate <= 4.0:
+            raise TTSInputError("Caramel-2 speed must be between 0.25 and 4.")
+        steps = kw.get("num_step", 16)
+        best_of = kw.get("best_of", 4)
+        schedule = kw.get("schedule", "cosine125_180")
+        if schedule not in SCHEDULES or best_of not in range(1, 5) or steps not in range(2, 65):
+            raise TTSInputError("Invalid Caramel-2 sampling settings.")
+        # Native PCM needs the pool again for its next chunk. Never park a
+        # pool worker on the lock held across yields, even after warmup.
+        with engine_in_use(self, yield_to_native=True), self._generation_lock:
+            self._load_locked()
+            audio = []
+            for chunk in chunks:
+                self._check_cancelled()
+                samples = self._model.generate(
+                    chunk, voice, seed, steps=steps, style=tone, schedule=schedule, best_of=best_of,
+                )
+                audio.append(torch.from_numpy(samples))
+        return _apply_speed(torch.cat(audio).float().view(1, -1), self.sample_rate, rate)
 
 
 # ── KittenTTS (lightweight English "Turbo" tier) ────────────────────────────
@@ -3013,8 +3263,8 @@ def _dia_tagged(text: str) -> str:
 _HF_REPO_ID = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+\Z")
 
 
-def _mlx_audio_installed_snapshot(repo_id: str) -> str:
-    """Local snapshot of an installed mlx-audio model, never downloaded here.
+def _installed_tts_snapshot(repo_id: str, required: tuple[str, ...] = ()) -> str:
+    """Local snapshot of an installed TTS model, never downloaded here.
 
     Handed a repo id, mlx-audio's ``load_model`` calls an online
     ``snapshot_download`` (a repo lookup, then one request per file on hub's
@@ -3036,10 +3286,11 @@ def _mlx_audio_installed_snapshot(repo_id: str) -> str:
     try:
         return snapshot_download(
             repo_id, revision=revision, cache_dir=cache_dir, local_files_only=True,
+            **({"allow_patterns": list(required)} if required else {}),
         )
     except Exception as exc:
         raise RuntimeError(
-            f"The mlx-audio model \"{repo_id}\" is not installed (or its download "
+            f"The TTS model \"{repo_id}\" is not installed (or its download "
             "is incomplete). Install it from the Model Catalogue, then generate again."
         ) from exc
 
@@ -3111,7 +3362,7 @@ def _outetts_speaker_file(ref_audio: str) -> str:
     try:
         st = os.stat(ref_audio)
     except OSError as e:
-        raise TTSInputError("The reference audio file is missing or unreadable.") from e
+        raise reference_error("The reference audio file is missing or unreadable.", e) from e
     digest = hashlib.sha256(
         f"{os.path.abspath(ref_audio)}|{st.st_size}|{st.st_mtime_ns}".encode()
     ).hexdigest()[:32]
@@ -3333,24 +3584,31 @@ class MLXAudioBackend(TTSBackend):
         return self._model_id
 
     def _curated_key(self) -> Optional[str]:
+        return self.curated_key_for(self._model_id)
+
+    @classmethod
+    def curated_key_for(cls, model_id: str) -> Optional[str]:
         key = next(
-            (key for key, repo in self.CURATED_MODELS.items() if repo == self._model_id), None
+            (key for key, repo in cls.CURATED_MODELS.items() if repo == model_id), None
         )
-        if key or not self._model_id or not os.path.isabs(self._model_id):
+        if key or not model_id or not os.path.isabs(model_id):
             return key
         import json
         from pathlib import Path
 
         try:
-            config = json.loads((Path(self._model_id) / "config.json").read_text(encoding="utf-8"))
+            config = json.loads((Path(model_id) / "config.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         if isinstance(config, dict) and config.get("model_type") == "kokoro":
             return "kokoro"
         if isinstance(config, dict) and config.get("model_type") == "voxcpm2":
             return "voxcpm2"
-        if isinstance(config, dict) and config.get("model_type") == "qwen3_tts" and config.get("tts_model_type") == "base":
-            return "qwen3-tts-base"
+        if isinstance(config, dict) and config.get("model_type") == "qwen3_tts":
+            if config.get("tts_model_type") == "base":
+                return "qwen3-tts-base"
+            if config.get("tts_model_type") == "voice_design":
+                return "qwen3-tts"
         return None
 
     def active_preset_voices(self) -> list[str]:
@@ -3415,7 +3673,7 @@ class MLXAudioBackend(TTSBackend):
             from pathlib import Path
             from mlx_audio.utils import get_model_name_parts
             load_kwargs["model_name_parts"] = get_model_name_parts(target)
-            target = Path(_mlx_audio_installed_snapshot(target))
+            target = Path(_installed_tts_snapshot(target))
         logger.info("Loading mlx-audio model %s", self._model_id)
         model = load_model(target, **load_kwargs)
         if is_repo and self._curated_key() == "kokoro" and getattr(model, "repo_id", "") is None:
@@ -4058,27 +4316,6 @@ class GPTSoVITSBackend(TTSBackend):
 # ── Sherpa-ONNX adapter (universal ONNX runtime, WASM-ready) ───────────────
 
 
-def _sherpa_model_file(model_dir: str) -> Optional[str]:
-    """Locate the ONNX graph inside a sherpa-onnx voice directory.
-
-    ``model.onnx`` wins when present. Otherwise a directory holding exactly
-    one ``*.onnx`` file (how Piper voices are packaged, named after the voice)
-    uses that file. Nothing found, or several candidates, gives ``None``
-    rather than a guess.
-    """
-    if not model_dir or not os.path.isdir(model_dir):
-        return None
-    preferred = os.path.join(model_dir, "model.onnx")
-    if os.path.isfile(preferred):
-        return preferred
-    candidates = [
-        os.path.join(model_dir, name)
-        for name in sorted(os.listdir(model_dir))
-        if name.lower().endswith(".onnx") and os.path.isfile(os.path.join(model_dir, name))
-    ]
-    return candidates[0] if len(candidates) == 1 else None
-
-
 def _sherpa_vits_extras(model_dir: str) -> dict[str, str]:
     """Optional phonemizer resources found next to a VITS/Piper model.
 
@@ -4097,6 +4334,22 @@ def _sherpa_vits_extras(model_dir: str) -> dict[str, str]:
     return extras
 
 
+class _ClassValue:
+    """A class attribute computed on each read (``preset_voices_of`` reads the class)."""
+
+    def __init__(self, compute):
+        self._compute = compute
+
+    def __get__(self, instance, owner):
+        return self._compute()
+
+
+def _sherpa_catalogue():
+    from services import sherpa_voices
+
+    return sherpa_voices.catalogue(os.environ.get("OMNIVOICE_SHERPA_MODEL", ""))
+
+
 class SherpaOnnxBackend(TTSBackend):
     """k2-fsa/sherpa-onnx — unified C++ ONNX runtime for TTS (and ASR).
 
@@ -4112,7 +4365,9 @@ class SherpaOnnxBackend(TTSBackend):
     Install: pip install sherpa-onnx
     Models: download from https://github.com/k2-fsa/sherpa-onnx/releases
 
-    Set ``OMNIVOICE_SHERPA_MODEL`` to the model directory path.
+    Set ``OMNIVOICE_SHERPA_MODEL`` to a model directory, or to a folder of
+    model directories. Voices are listed by ``services/sherpa_voices.py``.
+    VITS/Piper and Kokoro models load.
     """
 
     id = "sherpa-onnx"
@@ -4120,19 +4375,41 @@ class SherpaOnnxBackend(TTSBackend):
     # Sherpa-ONNX uses the onnxruntime providers — CPU is the universal
     # baseline; CUDA provider is available on Linux/Windows installs.
     gpu_compat = ("cuda", "cpu")
-    supports_cloning = False  # VITS speaker-id only; no ref_audio support
+    supports_cloning = False  # speaker ids only; no ref_audio support
     supports_voice_design = False  # speaker ids only; instruct is never read (#3413)
-    # generate() calls VITS generate(text, sid, speed) — no knobs (#3654).
+    # generate() calls sherpa's generate(text, sid, speed) — no knobs (#3654).
     supports_num_step = False
     supports_guidance_scale = False
 
+    # The voices of whatever is installed right now; no model is loaded.
+    PRESET_VOICES = _ClassValue(lambda: list(_sherpa_catalogue().voices()))
+    DEFAULT_VOICE = _ClassValue(lambda: next(iter(_sherpa_catalogue().voices()), None))
+
     def __init__(self):
         self._tts = None
+        self._loaded = None  # (model directory, espeak lang) of ``_tts``
+        # One model at a time: a voice switch waits for the running render.
+        self._lock = threading.Lock()
         self._model_dir = os.environ.get("OMNIVOICE_SHERPA_MODEL", "")
 
     def model_identity(self) -> Optional[str]:
+        """The model (and speaker) a request that names no voice renders."""
         model_dir = (self._model_dir or "").strip()
-        return os.path.basename(os.path.normpath(model_dir)) if model_dir else None
+        if not model_dir:
+            return None
+        from services import sherpa_voices
+
+        found = sherpa_voices.catalogue(model_dir)
+        if found.folder and found.models:
+            return next(iter(found.voices()))
+        return os.path.basename(os.path.normpath(model_dir))
+
+    @classmethod
+    def cache_identity(cls) -> Optional[str]:
+        """What long-form caches add to the engine id. None for a single model
+        directory, whose existing cache keys stay as they were."""
+        found = _sherpa_catalogue()
+        return next(iter(found.voices()), None) if found.folder else None
 
     @classmethod
     def is_available(cls) -> tuple[bool, str]:
@@ -4158,10 +4435,13 @@ class SherpaOnnxBackend(TTSBackend):
                 "restart VoiceStudio. Download models from "
                 "https://github.com/k2-fsa/sherpa-onnx/releases"
             )
-        if _sherpa_model_file(model_dir) is None:
+        from services import sherpa_voices
+
+        if not sherpa_voices.catalogue(model_dir).models:
             return False, (
                 f"OMNIVOICE_SHERPA_MODEL points to {model_dir!r}, but that directory "
-                "does not contain model.onnx or exactly one voice-named .onnx file. "
+                "does not contain model.onnx or exactly one voice-named .onnx file, "
+                "nor folders of such models. "
                 "Choose a sherpa-onnx TTS model directory containing that model and "
                 "tokens.txt (Piper archives use a per-voice filename). Download models "
                 "from https://github.com/k2-fsa/sherpa-onnx/releases"
@@ -4170,61 +4450,146 @@ class SherpaOnnxBackend(TTSBackend):
 
     @property
     def sample_rate(self) -> int:
+        from services import sherpa_voices
+
+        found = sherpa_voices.catalogue(self._model_dir)
+        if found.folder and found.models:
+            # One rate for every voice, so switching voices never changes the
+            # rate under a caller; lower-rate voices are upsampled to it.
+            return max(model.sample_rate or 22050 for model in found.models)
         if self._tts is not None:
             return self._tts.sample_rate
+        if found.models and found.models[0].sample_rate:
+            return found.models[0].sample_rate
         return 22050  # VITS default
 
     @property
     def supported_languages(self) -> list[str]:
         return ["multi"]  # depends on loaded model
 
-    def _ensure_loaded(self):
-        if self._tts is not None:
-            return
+    def _resolve_voice(self, voice: object):
+        """``(model, speaker id or None)``. An unknown voice raises: it must
+        never be spoken by another one."""
+        from services import sherpa_voices
 
-        ok, msg = self.is_available()
-        if not ok:
-            raise RuntimeError(f"Sherpa-ONNX unavailable: {msg}")
-
-        import sherpa_onnx
-
-        if not self._model_dir:
-            raise RuntimeError(
-                "OMNIVOICE_SHERPA_MODEL not set. Point it to a sherpa-onnx "
-                "TTS model directory (containing model.onnx + tokens.txt)."
+        found = sherpa_voices.catalogue(self._model_dir)
+        name = str(voice or "").strip()
+        if not name or name == "default":
+            return (found.models[0] if found.models else None), None
+        voices = found.voices()
+        if name not in voices:
+            raise ValueError(
+                f"Unknown Sherpa-ONNX voice {name!r}. Pick one of the installed voices."
             )
+        return voices[name]
 
-        model_file = _sherpa_model_file(self._model_dir)
-        tokens_file = os.path.join(self._model_dir, "tokens.txt")
-        if model_file is None:
+    def ensure_ready(self, **request) -> None:
+        """Warm the model this request will render (``voice``, ``language``),
+        so its load stays under the model-load budget."""
+        self._ensure_loaded(request or None)
+
+    def _ensure_loaded(self, request: Optional[dict] = None):
+        """Load ``request``'s model; without one, the default unless a model is
+        already resident."""
+        with self._lock:
+            if request is not None:
+                model, _sid, lang = self._plan(request)
+                self._load(model, lang)
+            elif self._tts is None:
+                self._load(self._resolve_voice(None)[0], "")
+
+    def _plan(self, kw: dict):
+        """``(model, speaker id, espeak lang)`` for one request's arguments."""
+        model, sid = self._resolve_voice(kw.get("voice"))
+        if sid is None:
+            # No voice named: speaker_id (multi-speaker models), else 0.
+            sid = int(kw.get("speaker_id", 0))
+        lang = ""
+        if model is not None and model.kind == "kokoro":
+            from services import sherpa_voices
+
+            lang = sherpa_voices.espeak_lang(
+                dict(model.names).get(sid), self._normalize_language_code(kw.get("language"))
+            )
+        return model, sid, lang
+
+    def _load(self, model, lang: str):
+        """Make ``model`` the resident one. The caller holds ``_lock``."""
+        if model is None:
+            ok, msg = self.is_available()
             raise RuntimeError(
+                f"Sherpa-ONNX unavailable: {msg}" if not ok else
                 f"No model.onnx found in {self._model_dir}. "
                 "Download a model from https://github.com/k2-fsa/sherpa-onnx/releases"
             )
+        key = (model.path, lang)
+        if self._tts is not None and self._loaded == key:
+            return
+        ok, msg = self.is_available()
+        if not ok:
+            raise RuntimeError(f"Sherpa-ONNX unavailable: {msg}")
+        if model.kind == "unsupported":
+            raise RuntimeError(
+                f"Sherpa-ONNX unavailable: {model.key} is a Kitten model, which this "
+                "engine cannot load. Use the KittenTTS engine, or a VITS, Piper or "
+                "Kokoro model."
+            )
 
-        logger.info("Loading sherpa-onnx TTS from %s", self._model_dir)
-        config = sherpa_onnx.OfflineTtsConfig(
-            model=sherpa_onnx.OfflineTtsModelConfig(
-                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=model_file,
-                    tokens=tokens_file,
-                    **_sherpa_vits_extras(self._model_dir),
+        import sherpa_onnx
+
+        tokens = os.path.join(model.path, "tokens.txt")
+        if model.kind == "kokoro":
+            from services import sherpa_voices
+
+            espeak = os.path.join(model.path, "espeak-ng-data")
+            if not os.path.isfile(tokens) or not os.path.isdir(espeak):
+                raise RuntimeError(
+                    f"Sherpa-ONNX unavailable: the Kokoro model {model.key} needs "
+                    "tokens.txt and espeak-ng-data. Unpack the whole archive again."
+                )
+            dict_dir = os.path.join(model.path, "dict")
+            model_config = sherpa_onnx.OfflineTtsModelConfig(
+                kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                    model=model.onnx,
+                    voices=os.path.join(model.path, "voices.bin"),
+                    tokens=tokens,
+                    data_dir=espeak,
+                    lexicon=sherpa_voices.kokoro_lexicons(model.path, lang),
+                    dict_dir=dict_dir if os.path.isdir(dict_dir) else "",
+                    lang=lang,
                 )
             )
-        )
-        self._tts = sherpa_onnx.OfflineTts(config)
+        else:
+            model_config = sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=model.onnx,
+                    tokens=tokens,
+                    **_sherpa_vits_extras(model.path),
+                )
+            )
+        # Release the previous model before the next one loads beside it.
+        self._tts = self._loaded = None
+        logger.info("Loading sherpa-onnx TTS from %s", model.path)
+        self._tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=model_config))
+        self._loaded = key
 
     def generate(self, text: str, **kw) -> torch.Tensor:
         import numpy as np
-        self._ensure_loaded()
 
         speed = float(kw.get("speed", 1.0))
-        # sherpa-onnx speaker ID (for multi-speaker VITS models)
-        sid = int(kw.get("speaker_id", 0))
-
-        audio = self._tts.generate(text, sid=sid, speed=speed)
+        model, sid, lang = self._plan(kw)
+        with self._lock:
+            self._load(model, lang)
+            tts = self._tts
+            audio = tts.generate(text, sid=sid, speed=speed)
         wav = np.array(audio.samples, dtype=np.float32)
         wav = torch.from_numpy(wav).unsqueeze(0)  # (1, n_samples)
+        from services import sherpa_voices
+
+        if sherpa_voices.catalogue(self._model_dir).folder and tts.sample_rate != self.sample_rate:
+            import torchaudio
+
+            wav = torchaudio.functional.resample(wav, tts.sample_rate, self.sample_rate)
         return wav
 
 
@@ -4246,6 +4611,8 @@ _LAZY_REGISTRY: dict[str, tuple[str, str]] = {
     # huggingface_hub + soundfile transitively when callers only need
     # the in-process OmniVoice. Resolves on first attribute / item access.
     "omnivoice-gguf": ("engines.omnivoice_gguf", "OmniVoiceGGUFBackend"),
+    # Apple-Silicon MLX OmniVoice runner (native batched generate_batch).
+    "omnivoice-mlx": ("engines.omnivoice_mlx", "OmniVoiceMLXBackend"),
     # Phase 3 Plan 03-01 (TTS-01): Supertonic-3 lives in its own engine
     # package for the same import-cycle reason as IndexTTS2 (its backend
     # module imports services.subprocess_backend which in turn imports
@@ -4280,6 +4647,9 @@ _LAZY_REGISTRY: dict[str, tuple[str, str]] = {
     # own Python 3.10 venv (upstream pins transformers==4.46.3 / torch==2.6.0,
     # which conflict with the parent's >=5.3). Gated behind its venv + a CUDA host.
     "ming-tts": ("engines.ming_tts", "MingTTSBackend"),
+    # ZONOS3-Small (MLX nvfp4) — opt-in, 64 GB Apple Silicon only, own venv
+    # (the runtime is a pinned, unreleased mlx-audio commit).
+    "zonos3-small": ("engines.zonos3_small", "Zonos3SmallBackend"),
     # audio.cpp (0xShug0/audio.cpp) — pure-C++ ggml runtime, no Python venv.
     # v1 serves Breeze-TTS-2 (en+zh, clone+design) through a parent-managed
     # audiocpp_server over loopback HTTP. Gated behind a server binary
@@ -4356,6 +4726,7 @@ class _LazyRegistry(dict):
 _REGISTRY: dict[str, type[TTSBackend]] = _LazyRegistry({
     "omnivoice":     OmniVoiceBackend,
     "cosyvoice":     CosyVoiceBackend,
+    "caramel-2":     Caramel2Backend,
     "kittentts":     KittenTTSBackend,
     "mlx-audio":     MLXAudioBackend,
     "voxcpm2":       VoxCPM2Backend,
@@ -4384,14 +4755,16 @@ _INSTALL_HINTS: dict[str, str] = {
     "omnivoice":     "pip install omnivoice  (bundled — no extra install needed)",
     "omnivoice-subprocess": "No extra install; uses the host OmniVoice install. Opt in with OMNIVOICE_TTS_BACKEND=omnivoice-subprocess (same model in a killable sidecar, for unattended reliability).",
     "cosyvoice":     "git clone --recursive FunAudioLLM/CosyVoice + pip install -r requirements.txt + SoX",
+    "caramel-2":     "naklecha/caramel-2 (2.4 GB)",
     "kittentts":     "pip install kittentts  (ONNX, CPU-only, ~80 MB)",
     "mlx-audio":     "pip install mlx-audio  (Apple Silicon only)",
-    "qwen3-tts":     "Operator-provisioned CUDA engine. See docs/engines/mlx-audio.md for setup.",
+    "qwen3-tts":     "Install Qwen3-TTS from Model Catalogue (NVIDIA CUDA, own venv), then download its 1.7B Base weights row. See docs/engines/qwen3-tts.md.",
     "voxcpm2":       'pip install "voxcpm>=2.0.3"  (floor: 2.0.3 fixed Apple-Silicon audio quality; CPU/MPS supported, CUDA recommended for speed)',
     "moss-tts-nano": "git clone OpenMOSS/MOSS-TTS-Nano && pip install -e .  (not on PyPI)",
     "indextts2":     "git clone --branch indextts-2.5 https://github.com/index-tts/index-tts.git && cd index-tts && uv venv .venv && uv pip install --python .venv/bin/python -e .  (Windows: .venv\\Scripts\\python.exe; NOT uv sync --all-extras)",
     "gpt-sovits":    "External API server — start api_v2.py on port 9880",
     "sherpa-onnx":   "pip install sherpa-onnx  (universal ONNX runtime, WASM-ready)",
+    "omnivoice-mlx": "pip install mlx-audio  (Apple Silicon only), then install the mlx-community/OmniVoice-bf16 checkpoint from the Model Catalogue (the engine never downloads it while generating); override the model with OMNIVOICE_MLX_OMNIVOICE_MODEL",
     "omnivoice-gguf":"Bundled — runs the C++ omnivoice-tts binary in bin/. An installed quant pair is reused; a missing one downloads from Serveurperso/OmniVoice-GGUF (pinned revision) on first generate. Offline hosts: see docs/engines/omnivoice-gguf.md.",
     "supertonic3":   "uv sync --extra supertonic  (CPU-only ONNX, 31 langs, ~400 MB model on first use; OpenRAIL-M model license)",
     "pockettts":     "uv sync --extra pockettts  (Kyutai, CPU-only, ~100 MB model on first use; MIT code + CC-BY-4.0 weights; HF-gated, review terms and set HF_TOKEN)",
@@ -4399,9 +4772,10 @@ _INSTALL_HINTS: dict[str, str] = {
     "dots-tts":      "git clone rednote-hilab/dots.tts + set OMNIVOICE_DOTS_TTS_DIR  (own venv, transformers==4.57; 2B, ~9 GB weights; CUDA/CPU, Linux/macOS only — on Windows use the audio.cpp dots.tts engine; Apache-2.0)",
     "confucius4-tts":"git clone netease-youdao/Confucius4-TTS + set OMNIVOICE_CONFUCIUS4_TTS_DIR  (own Python 3.10 venv; 14-lang cross-lingual zero-shot clone; ~5 GB weights auto-download; CUDA/ROCm/XPU/NPU/CPU, no MPS; Apache-2.0)",
     "ming-tts":      "git clone inclusionAI/Ming-3.0-tts + set OMNIVOICE_MING_TTS_DIR  (own Python 3.10 venv, transformers==4.46.3; 0.5B, ~3 GB weights auto-download; 7 langs zero-shot clone; NVIDIA CUDA only; MIT)",
+    "zonos3-small":  "Install ZONOS3-Small from Model Catalogue (Apple Silicon with 64 GB of memory or more, own venv), then download its 40 GB weights row. See docs/engines/zonos3-small.md.",
     "audiocpp":     "download the matching audio.cpp v0.9.7 prebuilt + set OMNIVOICE_AUDIOCPP_BIN, then explicitly install Breeze-TTS-2 in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF server, no Python; en+zh clone+design; ~4.73 GiB; weights research/non-commercial only)",
     "audiocpp-dots": "download the matching audio.cpp v0.9.7 prebuilt (Model Catalogue installs it) + explicitly install dots.tts SOAR in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF on Windows, macOS and Linux; multilingual voice cloning; ~3 GB; Apache-2.0)",
-    "audiocpp-drama3": "install audio.cpp v0.9.7 (Model Catalogue installs it) + Drama 3 Q3_K_S GGUF in Model Catalogue → Models  (native Vulkan/CUDA/Metal GGUF; 35B MoE multilingual clone + inline/scoped tags; ~18.93 GiB, 24 GB+ GPU recommended; Built with Fish Audio — Fish Audio Community License v1.0)",
+    "audiocpp-drama3": "install audio.cpp v0.9.7 (Model Catalogue installs it) + Drama 3 GGUF in Model Catalogue → Models  (35B MoE multilingual clone + inline/scoped tags, 15.88–23.87 GiB download, GPU staging or CPU fallback; Built with Fish Audio — Fish Audio Community License v1.0)",
     "cosyvoice-gguf": "Build Lourdle/cosyvoice.cpp at the documented pinned revision with Vulkan enabled; set OMNIVOICE_COSYVOICE_GGUF_DIR and install its GGUF/ONNX model assets from Model Catalogue (native Vulkan/CPU; no automatic runtime download).",
 }
 
@@ -4437,7 +4811,9 @@ _ENGINE_DOCS: dict[str, str] = {
     "omnivoice":            "docs/engines/omnivoice.md",
     "omnivoice-subprocess": "docs/engines/omnivoice-subprocess.md",
     "omnivoice-gguf":       "docs/engines/omnivoice-gguf.md",
+    "omnivoice-mlx":        "docs/engines/omnivoice-mlx.md",
     "cosyvoice":            "docs/engines/cosyvoice.md",
+    "caramel-2":            "docs/engines/caramel-2.md",
     "kittentts":            "docs/engines/kittentts.md",
     "mlx-audio":            "docs/engines/mlx-audio.md",
     "voxcpm2":              "docs/engines/voxcpm2.md",
@@ -4446,6 +4822,7 @@ _ENGINE_DOCS: dict[str, str] = {
     "dots-tts":             "docs/engines/dots-tts.md",
     "confucius4-tts":       "docs/engines/confucius4-tts.md",
     "ming-tts":             "docs/engines/ming-tts.md",
+    "zonos3-small":         "docs/engines/zonos3-small.md",
     "indextts2":            "docs/engines/indextts.md",
     "gpt-sovits":           "docs/engines/gpt-sovits.md",
     "sherpa-onnx":          "docs/engines/sherpa-onnx.md",
@@ -4455,7 +4832,7 @@ _ENGINE_DOCS: dict[str, str] = {
     "audiocpp-dots":        "docs/engines/audio-cpp.md",
     "audiocpp-drama3":      "docs/engines/audio-cpp.md",
     "cosyvoice-gguf":       "docs/engines/cosyvoice-gguf.md",
-    "qwen3-tts":            "docs/engines/mlx-audio.md",
+    "qwen3-tts":            "docs/engines/qwen3-tts.md",
 }
 
 
@@ -4496,10 +4873,9 @@ def _sidecar_installable_ids() -> frozenset[str]:
     installer module is tiny, but keeping the import inside the function
     means a broken/absent installer can never take the engine picker down.
 
-    All current sidecar SPECS are TTS engines, so only this registry carries
-    ``one_click_install``; the first non-TTS sidecar engine will need the same
-    field plumbed into asr_backend/llm_backend.list_backends and the Install
-    button into their matrix rows.
+    SPECS span TTS and ASR sidecar engines; asr_backend.list_backends carries
+    the same ``one_click_install`` field so the Install button renders in the
+    ASR matrix rows too (llm_backend has no sidecar engine yet).
     """
     try:
         # Host-aware: an engine whose installer cannot work on THIS machine
@@ -4547,6 +4923,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
           "setup_snippet":  Optional[str],          # exact `export VAR=...` for path-gated opt-in engines
           "docs_url":       Optional[str],          # this engine's doc page (registry-authored constant)
           "one_click_install": bool,                # services.sidecar_install can provision it in-app
+          "install_device": Optional[str],         # torch device that install pins; null when it does not force one
           "last_error":     Optional[str],          # cached most-recent failure
           "isolation_mode": "in-process" | "subprocess",
           "gpu_compat":     list[str],              # subset of {cuda, rocm, mps, vulkan, xpu, npu, cpu}
@@ -4557,6 +4934,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
           "supports_instruct": bool,              # separately declared text instructions
           "expression_caps": {"emotion": "graded" | "direction" | "none",
                               "tags": list[str]},   # inline reaction tags it renders (#3422)
+          "phoneme_formats": list[str],             # lowered phoneme notations (e.g. ["cmu"])
           "supports_voice_design": Optional[bool],  # False = needs a reference clip;
                                                     #   None = undeclared (design allowed)
           "preset_voices":  list[str],              # built-in voice ids a request may pick (``voice``); [] = none
@@ -4590,6 +4968,14 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
     from core.device_caps import detect_host_caps
     from services.engine_disk_usage import disk_summary_for
     from services.engine_evidence import snapshot as execution_snapshot
+    try:
+        from services.sidecar_install import install_compute_device
+    except Exception:  # noqa: BLE001 - a broken installer must not empty the engine list
+        logger.warning("list_backends: sidecar installer unavailable", exc_info=True)
+
+        def install_compute_device(_engine_id):
+            return None
+    from core.device_caps import mlx_supported
     caps = detect_host_caps()
     installable = _sidecar_installable_ids()
 
@@ -4597,7 +4983,13 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
     for bid, cls in _REGISTRY.items():
         if not include_hidden and caps.family == "mps" and bid == "omnivoice-subprocess":
             continue
-        cls = _effective_backend_class(bid, cls, caps.family)
+        # The MLX twin of OmniVoice is not listed where MLX cannot exist.
+        if not include_hidden and bid == "omnivoice-mlx" and not mlx_supported()[0]:
+            continue
+        try:
+            cls = _effective_backend_class(bid, cls, caps.family)
+        except Exception:  # noqa: BLE001 - list the registered class instead
+            logger.warning("list_backends: could not resolve the sidecar of %s", bid, exc_info=True)
         try:
             ok, msg = cls.is_available()
         except Exception:
@@ -4696,6 +5088,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
             "supports_instruct": getattr(cls, "supports_instruct", False) is True,
             # Emotion mechanism + inline reaction tags the engine renders (#3422).
             "expression_caps": expression_caps(cls),
+            "phoneme_formats": list(getattr(cls, "phoneme_formats", ())),
             # Voice Design gate: False hides Design for reference-only engines.
             "supports_voice_design": voice_design_support(cls),
             # Reference-length truth (#2281): how much of a clone clip the
@@ -4715,6 +5108,9 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
             # in-app (Settings renders an Install button instead of leading
             # with the manual setup snippet).
             "one_click_install": bid in installable,
+            # The install button names this, not the host accelerator: a
+            # Windows ROCm host still pins a CPU sidecar torch (#4827).
+            "install_device": install_compute_device(bid),
             "disk_usage": disk_summary_for(bid),
             "last_error": _LAST_ERRORS.get(bid),
             "isolation_mode": isolation,
@@ -4759,6 +5155,7 @@ _OWN_VENV_SIDECARS: dict[str, tuple[str, str]] = {
     "voxcpm2": ("engines.voxcpm2_subprocess", "VoxCPM2SubprocessBackend"),
     "moss-tts-nano": ("engines.moss_tts_nano_subprocess", "MossTTSNanoSubprocessBackend"),
     "cosyvoice": ("engines.cosyvoice_subprocess", "CosyVoiceSubprocessBackend"),
+    "qwen3-tts": ("engines.qwen3_tts_cuda_subprocess", "QwenCUDASubprocessBackend"),
 }
 
 
@@ -4768,6 +5165,12 @@ def _effective_backend_class(
     host_family: str | None = None,
 ) -> type[TTSBackend]:
     """Resolve host-specific containment without changing the configured id."""
+    if backend_id == "qwen3-tts":
+        from services.qwen_checkpoint import checkpoint_variant
+
+        # The isolated worker implements reference-conditioned Base only.
+        if checkpoint_variant() != "base":
+            return backend_cls
     sidecar = _OWN_VENV_SIDECARS.get(backend_id)
     if sidecar is not None:
         import importlib
@@ -4818,7 +5221,7 @@ def language_options(backend_id: str) -> Optional[list[str]]:
     try:
         # The native OmniVoice adapters use this exact vocabulary at inference,
         # plus the app picker names it resolves ("Arabic" for dub, #3651).
-        if backend_id in {"omnivoice", "omnivoice-subprocess", "omnivoice-gguf"}:
+        if backend_id in {"omnivoice", "omnivoice-subprocess", "omnivoice-gguf", "omnivoice-mlx"}:
             return with_variant_names(sorted(set(LANG_NAME_TO_ID) | set(APP_LANGUAGE_NAMES)))
         backend = get_backend_class(backend_id)()
         if backend_id == "mlx-audio" and backend.model_identity() == backend.CURATED_MODELS.get("kokoro"):
@@ -4992,6 +5395,7 @@ def active_routing() -> dict | None:
     verdict for the active engine (no silent CPU fallback). Never raises.
     """
     try:
+        # runner-agnostic on purpose: routing verdict display; generation routes map it with effective_engine_id().
         active = active_backend_id()
         for b in list_backends(include_hidden=True):
             if b.get("id") == active:
@@ -5098,8 +5502,13 @@ def ensure_active_engine_licence() -> None:
     For job entry points that may render remotely and so never reach the local
     instance cache. An unknown engine id is left to the caller's own error.
     """
+    from services.omnivoice_runner import effective_engine_id
+
     try:
-        cls = get_backend_class(active_backend_id())
+        # Check the engine that will actually render: with the MLX runner on,
+        # ``omnivoice`` is served by ``omnivoice-mlx`` (another model and
+        # licence record), exactly as get_active_tts_backend() maps it.
+        cls = get_backend_class(effective_engine_id(active_backend_id()))
     except ValueError:
         return
     ensure_engine_licence(cls)
@@ -5121,7 +5530,8 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
     unload-and-reconstruct path as an id switch.
     """
     global _active_instance, _active_instance_id, _active_mlx_model_key
-    bid = active_backend_id()
+    from services.omnivoice_runner import effective_engine_id
+    bid = effective_engine_id(active_backend_id())
     cls = get_backend_class(bid)
     # Before the switch below: a refused engine must not unload the working one.
     ensure_engine_licence(cls)
@@ -5138,9 +5548,13 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
     # Switching engines (or, for mlx-audio, switching curated models): release
     # the outgoing one first. Best-effort so a bad unload() can never block
     # the switch.
+    # The same id can also change class: an own-venv install that appears
+    # after the in-process instance was cached (_OWN_VENV_SIDECARS) must take
+    # over, not leave the stale in-process engine serving it (#4694).
     switching = _active_instance is not None and (
         _active_instance_id != bid
         or (bid == "mlx-audio" and mlx_model_key != _active_mlx_model_key)
+        or (cls is not OmniVoiceBackend and type(_active_instance) is not cls)
     )
     if switching:
         try:
@@ -5158,8 +5572,39 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
         # already released any *different* previous engine.
         return OmniVoiceBackend(model=model)
 
+    if bid == "omnivoice-mlx" and _active_instance_id == bid:
+        # The shared cache entry may have been dropped (runner switch) or swept
+        # since this slot was filled: follow it, never keep a second copy.
+        # Resolve, publish and return under one hold of the cache lock: a
+        # Settings thread clearing the slot (drop_engine_instance) cannot land
+        # between the identity check and the return, and what is returned is the
+        # locally resolved instance, never a re-read of the global.
+        stale = None
+        with _ENGINE_CACHE_LOCK:
+            shared = get_engine_instance(cls)
+            if shared is not _active_instance:
+                stale = _active_instance
+            _active_instance = shared
+            _active_instance_id = bid
+            _active_mlx_model_key = mlx_model_key
+        if stale is not None:
+            _retire_and_stop(stale)
+        return shared
+
     if _active_instance is None or _active_instance_id != bid:
-        _active_instance = OmniVoiceBackend(model=model) if cls is OmniVoiceBackend else cls()
+        if cls is OmniVoiceBackend:
+            _active_instance = OmniVoiceBackend(model=model)
+        elif bid == "omnivoice-mlx":
+            # One MLX engine per process: share the API path's cached instance
+            # so there is a single model, broker and lock (not two copies).
+            # Published and returned under the cache lock, as above.
+            with _ENGINE_CACHE_LOCK:
+                shared = _active_instance = get_engine_instance(cls)
+                _active_instance_id = bid
+                _active_mlx_model_key = mlx_model_key
+            return shared
+        else:
+            _active_instance = cls()
         _active_instance_id = bid
         _active_mlx_model_key = mlx_model_key
     return _active_instance
@@ -5192,17 +5637,60 @@ _ENGINE_LAST_USED: dict[type, float] = {}
 # under the thread rendering it.
 _ENGINE_IN_USE: dict[type, int] = {}
 _RETIRED_ENGINES: dict[type, list[object]] = {}
+#: Instances dropped from the cache for good (runner switch, idle sweep). A
+#: request that looked one up before the drop must not load it again next to
+#: its replacement; it re-resolves instead (see :func:`engine_dropped`).
+_DROPPED_ENGINES: "weakref.WeakSet" = weakref.WeakSet()
 
 
-def _retire_engine(instance) -> None:
-    """Unload a replaced model once every request holding its class has finished."""
+def _mark_dropped(inst) -> None:
+    try:
+        _DROPPED_ENGINES.add(inst)
+    except TypeError:  # not weak-referenceable (test doubles)
+        pass
+
+
+def engine_dropped(instance) -> bool:
+    """True when ``instance`` left the engine cache for good."""
     with _ENGINE_CACHE_LOCK:
-        if _ENGINE_IN_USE.get(type(instance)):
-            retired = _RETIRED_ENGINES.setdefault(type(instance), [])
-            if not any(old is instance for old in retired):
-                retired.append(instance)
-            return
-        instance.unload()
+        try:
+            return instance in _DROPPED_ENGINES
+        except TypeError:
+            return False
+
+
+def engine_released(instance) -> bool:
+    """True when ``instance`` was dropped and its unload is no longer pending.
+
+    A dropped engine that a request still leases is parked until the lease ends
+    and may keep serving it; once released, loading it again would leave a model
+    outside the cache that nothing ever frees.
+    """
+    with _ENGINE_CACHE_LOCK:
+        parked = any(old is instance for old in _RETIRED_ENGINES.get(type(instance), ()))
+        return engine_dropped(instance) and not parked
+
+
+def _retire_engine(instance) -> bool:
+    """Unload a replaced model once every request holding its class has finished.
+
+    Returns True when the model was unloaded now, False when it was deferred to
+    the last lease holder. The unload runs OUTSIDE ``_ENGINE_CACHE_LOCK``: an
+    engine's ``unload()`` may wait for its own model lock, which a loader holds
+    while it needs the cache lock, so unloading under the cache lock could
+    deadlock the two in opposite order (every engine lookup would then block).
+    """
+    with _ENGINE_CACHE_LOCK:
+        # Out of the cache in the same step: a lookup takes a leased engine back
+        # from the retired set and otherwise builds a new one. It never gets an
+        # engine about to be unloaded.
+        if _ENGINE_INSTANCES.get(type(instance)) is instance:
+            _ENGINE_INSTANCES.pop(type(instance))
+            _mark_dropped(instance)
+        if _defer_retirement_locked(instance):
+            return False
+    instance.unload()
+    return True
 
 def _idle_seconds_from_env(name: str, default: float, *, floor: float) -> float:
     """Read a tunable idle duration, ignoring anything unusable.
@@ -5239,6 +5727,22 @@ class EngineBusyError(RuntimeError):
 
 
 _ENGINE_NATIVE_STREAM: set[type] = set()
+
+
+@contextmanager
+def engine_leased_for(engine_id: str, **kw):
+    """Look up the cached engine for ``engine_id`` AND lease it in one step.
+
+    Lookup and lease happen under one hold of the cache lock, so a runner
+    switch cannot retire the instance between the two: once this yields, a
+    retirement defers the unload (and the broker stop) until the lease ends, and
+    a queued job cannot revive an engine that was retired before it started.
+    """
+    with contextlib.ExitStack() as stack:
+        with _ENGINE_CACHE_LOCK:
+            inst = get_engine_instance_for(engine_id)
+            stack.enter_context(engine_in_use(inst, **kw))
+        yield inst
 
 
 @contextmanager
@@ -5281,6 +5785,8 @@ def engine_in_use(instance, *, now: Optional[float] = None,
         for old in retired:
             try:
                 old.unload()
+                if hasattr(old, "shutdown_broker"):
+                    old.shutdown_broker()
             except Exception:
                 logger.warning("retired engine unload failed", exc_info=True)
 
@@ -5302,10 +5808,26 @@ def get_engine_instance(cls, *, now: Optional[float] = None):
             # curated models) must take effect; otherwise the old model keeps
             # speaking under the new name. A job still holding it keeps its copy.
             stale = inst
+            _mark_dropped(stale)
             inst = None
         if inst is None:
+            # A runner switch away and back while a request still holds the
+            # engine leaves the first instance retired but alive (loaded model,
+            # running broker). Take it back instead of building a second engine
+            # and broker next to it; it is only reused when still built for the
+            # wanted model.
+            retired = _RETIRED_ENGINES.get(cls) or []
+            for cand in list(retired):
+                if hasattr(cand, "shutdown_broker") and not _built_for_other_model(cls, cand):
+                    retired.remove(cand)
+                    inst = cand
+                    _DROPPED_ENGINES.discard(cand)
+                    break
+            if not retired:
+                _RETIRED_ENGINES.pop(cls, None)
+        if inst is None:
             inst = cls()
-            _ENGINE_INSTANCES[cls] = inst
+        _ENGINE_INSTANCES[cls] = inst
         _ENGINE_LAST_USED[cls] = time.monotonic() if now is None else float(now)
     if stale is not None:
         try:
@@ -5313,6 +5835,84 @@ def get_engine_instance(cls, *, now: Optional[float] = None):
         except Exception as exc:  # noqa: BLE001
             logger.warning("model switch: %s.unload() raised: %s", type(stale).__name__, exc)
     return inst
+
+
+def drop_engine_instance(engine_id: str) -> bool:
+    """Forget the cached instance of ``engine_id`` and free what it holds.
+
+    Used when a runner switch makes an engine unreachable (omnivoice-mlx after
+    switching back to PyTorch), so its model and batching thread do not stay
+    resident. Clears the active-engine slot too when it holds that engine, so
+    the next request of either path builds one new instance instead of one
+    path reloading the dropped copy next to it. A request still using the
+    engine finishes first; only an idle engine also has its broker stopped
+    (it is recreated lazily if reused). Returns True when an instance was
+    dropped.
+    """
+    global _active_instance, _active_instance_id, _active_mlx_model_key
+    dropped: list = []
+    idle: list = []
+    with _ENGINE_CACHE_LOCK:
+        for cls in [c for c, i in _ENGINE_INSTANCES.items() if getattr(i, "id", None) == engine_id]:
+            dropped.append(_ENGINE_INSTANCES.pop(cls))
+            _ENGINE_LAST_USED.pop(cls, None)
+        active = _active_instance
+        if active is not None and (
+                _active_instance_id == engine_id or getattr(active, "id", None) == engine_id):
+            _active_instance = None
+            _active_instance_id = None
+            _active_mlx_model_key = None
+            if not any(i is active for i in dropped):
+                dropped.append(active)
+        # Decide each instance's fate in the SAME lock hold that removed it: a
+        # leased engine goes straight into the retired set, so a concurrent
+        # get_engine_instance() finds it there and takes it back instead of
+        # building a second engine and broker next to it while it still renders.
+        for inst in dropped:
+            _mark_dropped(inst)
+            if not _defer_retirement_locked(inst):
+                idle.append(inst)
+    # The unload and broker stop never run under the cache lock (see
+    # _retire_engine): unload() may wait for the model lock.
+    for inst in idle:
+        _stop_idle(inst)
+    return bool(dropped)
+
+
+def _defer_retirement_locked(inst) -> bool:
+    """Park ``inst`` in the retired set when a job still holds its class.
+
+    Caller holds ``_ENGINE_CACHE_LOCK``. Returns True when deferred (the last
+    lease holder unloads it and stops its broker), False when it is idle and
+    the caller must stop it after releasing the lock.
+    """
+    if not _ENGINE_IN_USE.get(type(inst)):
+        return False
+    retired = _RETIRED_ENGINES.setdefault(type(inst), [])
+    if not any(old is inst for old in retired):
+        retired.append(inst)
+    return True
+
+
+def _stop_idle(inst) -> None:
+    """Unload an idle dropped engine and stop its batching thread. Never raises."""
+    try:
+        inst.unload()
+        if hasattr(inst, "shutdown_broker"):
+            inst.shutdown_broker()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("drop %s: %s", getattr(inst, "id", type(inst).__name__), exc)
+
+
+def _retire_and_stop(inst) -> None:
+    """Retire ``inst`` and, when no job holds it, stop its batching thread too."""
+    try:
+        # Never unload under the cache lock (see _retire_engine); the return
+        # value says whether the unload ran now or waits for a lease holder.
+        if _retire_engine(inst) and hasattr(inst, "shutdown_broker"):
+            inst.shutdown_broker()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("drop %s: %s", getattr(inst, "id", type(inst).__name__), exc)
 
 
 def _built_for_other_model(cls, inst) -> bool:
@@ -5365,12 +5965,17 @@ def release_idle_engines(
             inst = _ENGINE_INSTANCES.pop(cls, None)
             _ENGINE_LAST_USED.pop(cls, None)
             if inst is not None:
+                _mark_dropped(inst)
                 pending.append((getattr(cls, "id", cls.__name__), inst))
 
     released: list[str] = []
     for engine_id, inst in pending:
         try:
             inst.unload()
+            # The instance left the cache: stop its batching thread too, so
+            # neither the thread nor anything it still references outlives it.
+            if hasattr(inst, "shutdown_broker"):
+                inst.shutdown_broker()
         except Exception as exc:  # noqa: BLE001
             logger.warning("idle unload: %s.unload() raised: %s", engine_id, exc)
         released.append(engine_id)
@@ -5430,7 +6035,8 @@ async def resolve_generation_backend(
         live *instance*, not the class, so a model-dependent adapter like
         MLX-Audio (Kokoro vs. CSM) is judged by what's actually loaded.
     """
-    engine_id = active_backend_id()
+    from services.omnivoice_runner import effective_engine_id
+    engine_id = effective_engine_id(active_backend_id())
     try:
         backend_cls = get_backend_class(engine_id)
     except ValueError as e:

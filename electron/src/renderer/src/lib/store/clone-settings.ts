@@ -20,14 +20,34 @@ const LEGACY_DEFAULT_STEPS = 16;
 export const STEPS_MIGRATED_STORAGE_KEY = 'voicestudio.clone.steps-quality-first';
 const PERSIST_DEBOUNCE_MS = 250;
 
+export const CARAMEL_TONES = [
+  'normal',
+  'thinking',
+  'happy',
+  'excited',
+  'serious',
+  'shout',
+] as const;
+export const CARAMEL_SCHEDULES = [
+  'cosine125_180',
+  'cosine130_185',
+  'linear120_185',
+  'flat125',
+] as const;
+
 export interface CloneSettings {
+  caramelTone: (typeof CARAMEL_TONES)[number];
+  caramelBestOf: number;
+  caramelSchedule: (typeof CARAMEL_SCHEDULES)[number];
+  caramelSeed: string;
   text: string;
   /** Display name; 'Auto' is omitted on the wire. */
   language: string;
   refText: string;
   instruct: string;
   /** Optional IndexTTS2 emotion direction, separate from voice identity. */
-  emotionMode: 'none' | 'text' | 'vector';
+  emotionMode: 'none' | 'text' | 'vector' | 'audio';
+  emotionProfileId: string;
   emotionText: string;
   /** Recommended 0..0.6 strength for IndexTTS2 text emotion. */
   emotionAlpha: number;
@@ -37,6 +57,8 @@ export interface CloneSettings {
   direction: string;
   /** Sampling steps; null = the active engine's best quality (the default). */
   steps: number | null;
+  verifySpeech: boolean;
+  spellInitialisms: boolean;
   wavBits: 16 | 24 | 32;
   effectPreset: 'broadcast' | 'raw';
   /** Built-in voice id for preset engines; '' = the engine's default. */
@@ -57,21 +79,30 @@ export interface CloneSettings {
   trimEngineSilence: boolean;
   showOverrides: boolean;
   selectedProfileId: string | null;
+  blendProfileId: string;
+  blendWeight: number;
   autoPlay: boolean;
 }
 
 export const DEFAULT_CLONE_SETTINGS: CloneSettings = {
+  caramelTone: 'normal',
+  caramelBestOf: 4,
+  caramelSchedule: 'cosine125_180',
+  caramelSeed: '',
   text: '',
   language: 'Auto',
   refText: '',
   instruct: '',
   emotionMode: 'none',
+  emotionProfileId: '',
   emotionText: '',
   emotionAlpha: 0.6,
   emotionVector: [0, 0, 0, 0, 0, 0, 0, 0],
   direction: '',
   // Quality first: each engine's best value until the user picks one.
   steps: null,
+  spellInitialisms: false,
+  verifySpeech: false,
   wavBits: 16,
   effectPreset: 'broadcast',
   presetVoice: '',
@@ -88,12 +119,21 @@ export const DEFAULT_CLONE_SETTINGS: CloneSettings = {
   trimEngineSilence: false,
   showOverrides: false,
   selectedProfileId: null,
+  blendProfileId: '',
+  blendWeight: 0.5,
   autoPlay: false,
 };
 
 /** Whether `value` is a valid stored value for the clone setting `key`. */
 export function acceptsCloneSetting(key: keyof CloneSettings, value: unknown): boolean {
-  if (key === 'emotionMode') return value === 'none' || value === 'text' || value === 'vector';
+  if (key === 'caramelTone') return CARAMEL_TONES.some((tone) => tone === value);
+  if (key === 'caramelSchedule') return CARAMEL_SCHEDULES.some((schedule) => schedule === value);
+  if (key === 'caramelBestOf') return [1, 2, 3, 4].some((n) => n === value);
+  if (key === 'caramelSeed')
+    return typeof value === 'string' && /^\d{0,10}$/.test(value) && Number(value) <= 2147483647;
+  if (key === 'emotionMode')
+    return value === 'none' || value === 'text' || value === 'vector' || value === 'audio';
+  if (key === 'emotionProfileId') return typeof value === 'string' && value.length <= 128;
   if (key === 'emotionText' || key === 'direction')
     return typeof value === 'string' && value.length <= 500;
   if (key === 'emotionVector')
@@ -108,6 +148,8 @@ export function acceptsCloneSetting(key: keyof CloneSettings, value: unknown): b
     return value === null || (typeof value === 'number' && Number.isFinite(value));
   if (key === 'wavBits') return value === 16 || value === 24 || value === 32;
   if (key === 'effectPreset') return value === 'broadcast' || value === 'raw';
+  if (key === 'blendProfileId') return typeof value === 'string' && value.length <= 128;
+  if (key === 'blendWeight') return typeof value === 'number' && value > 0 && value < 1;
   if (key === 'selectedProfileId') return value === null || typeof value === 'string';
   if (key === 'paragraphGapMs')
     return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5000;
@@ -228,7 +270,13 @@ export function patchCloneSettings(partial: Partial<CloneSettings>): void {
 /** Restore next-take quality without touching voice controls or the draft. */
 export function resetAudioQuality(): void {
   const { wavBits, steps, effectPreset } = DEFAULT_CLONE_SETTINGS;
-  patchCloneSettings({ wavBits, steps, effectPreset });
+  patchCloneSettings({
+    wavBits,
+    steps,
+    effectPreset,
+    spellInitialisms: false,
+    verifySpeech: false,
+  });
 }
 
 /** Restore voice controls without changing next-take quality or the draft. */
@@ -246,6 +294,7 @@ export function resetVoiceControls(): void {
     paragraphGapMs,
     trimEngineSilence,
     emotionMode,
+    emotionProfileId,
     emotionText,
     emotionAlpha,
     emotionVector,
@@ -263,6 +312,7 @@ export function resetVoiceControls(): void {
     paragraphGapMs,
     trimEngineSilence,
     emotionMode,
+    emotionProfileId,
     emotionText,
     emotionAlpha,
     emotionVector: [...emotionVector],
@@ -274,6 +324,8 @@ export function resetOverrides(): void {
   const { steps, cfg, speed, tShift, posTemp, classTemp, layerPenalty, denoise, postprocess } =
     DEFAULT_CLONE_SETTINGS;
   patchCloneSettings({
+    spellInitialisms: false,
+    verifySpeech: false,
     wavBits: DEFAULT_CLONE_SETTINGS.wavBits,
     effectPreset: DEFAULT_CLONE_SETTINGS.effectPreset,
     steps,
@@ -289,6 +341,7 @@ export function resetOverrides(): void {
     paragraphGapMs: DEFAULT_CLONE_SETTINGS.paragraphGapMs,
     trimEngineSilence: DEFAULT_CLONE_SETTINGS.trimEngineSilence,
     emotionMode: DEFAULT_CLONE_SETTINGS.emotionMode,
+    emotionProfileId: '',
     emotionText: DEFAULT_CLONE_SETTINGS.emotionText,
     emotionAlpha: DEFAULT_CLONE_SETTINGS.emotionAlpha,
     emotionVector: [...DEFAULT_CLONE_SETTINGS.emotionVector],

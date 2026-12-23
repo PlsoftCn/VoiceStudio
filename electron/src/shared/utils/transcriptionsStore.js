@@ -39,7 +39,12 @@ function nextTranscriptionId(entries) {
 /** Append a completed transcript using the existing 200-entry storage contract. */
 export function addTranscription(entry) {
   const existing = loadTranscriptions();
+  // A request's answer can reach two tabs; it is one row.
+  const requestId = typeof entry.request_id === 'string' ? entry.request_id : '';
+  const duplicate = requestId && existing.find((item) => item?.request_id === requestId);
+  if (duplicate) return duplicate;
   const newEntry = {
+    ...(requestId ? { request_id: requestId } : {}),
     id: nextTranscriptionId(existing),
     text: entry.text || '',
     language: entry.language || 'unknown',
@@ -84,6 +89,27 @@ export function removeTranscription(id) {
   if (!Array.isArray(entries)) throw new Error('Invalid transcription history');
   const index = entries.findIndex((entry) => entry?.id === id);
   if (index >= 0) entries.splice(index, 1);
+  localStorage.setItem(TRANSCRIPTIONS_KEY, JSON.stringify(entries));
+  window.dispatchEvent(new CustomEvent(TRANSCRIPTION_EVENT));
+}
+
+/** Save against the snapshot the editor opened. Keep recognition and cleanup intact. */
+export function saveTranscriptEdit(snapshot, text) {
+  const entries = JSON.parse(localStorage.getItem(TRANSCRIPTIONS_KEY) || '[]');
+  const entry = entries.find((item) => item?.id === snapshot.id);
+  if (
+    !entry ||
+    entry.timestamp !== snapshot.timestamp ||
+    entry.text !== snapshot.text ||
+    entry.refined_text !== snapshot.refined_text ||
+    entry.edited_text !== snapshot.edited_text
+  ) {
+    throw new Error('Transcript changed while editing');
+  }
+  const value = text.trim();
+  if (!value) throw new Error('Empty transcript');
+  if (value === (entry.refined_text?.trim() || entry.text.trim())) delete entry.edited_text;
+  else entry.edited_text = value;
   localStorage.setItem(TRANSCRIPTIONS_KEY, JSON.stringify(entries));
   window.dispatchEvent(new CustomEvent(TRANSCRIPTION_EVENT));
 }

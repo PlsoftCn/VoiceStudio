@@ -1,3 +1,4 @@
+import { argosInstall } from '@/lib/install-activity';
 import type { Dispatch, SetStateAction, RefObject } from 'react';
 import type { TFunction } from 'i18next';
 import type { QueryClient } from '@tanstack/react-query';
@@ -35,8 +36,6 @@ export interface DubWorkflowActionsInput {
   translationReady: boolean;
   llmAgentReady: boolean;
   missingArgosPacks: { source_lang: string; target_lang: string; installed: boolean }[];
-  installingArgosPacks: boolean;
-  setInstallingArgosPacks: Dispatch<SetStateAction<boolean>>;
   argosPackRequest: ArgosPackRequest;
   queryClient: QueryClient;
   ttsBlocker: 'engine' | 'loading' | null;
@@ -86,8 +85,6 @@ export function useDubWorkflowActions({
   translationReady,
   llmAgentReady,
   missingArgosPacks,
-  installingArgosPacks,
-  setInstallingArgosPacks,
   argosPackRequest,
   queryClient,
   ttsBlocker,
@@ -138,8 +135,10 @@ export function useDubWorkflowActions({
     if (skipped.length) toast.error(t('dub.multi_lang_skipped', { langs: skipped.join(', ') }));
   };
   const installArgosLanguagePacks = async () => {
-    if (!missingArgosPacks.length || installingArgosPacks) return;
-    setInstallingArgosPacks(true);
+    if (!missingArgosPacks.length || argosInstall.state) return;
+    argosInstall.setState(() =>
+      missingArgosPacks.map((pair) => pair.source_lang + ' → ' + pair.target_lang).join(', '),
+    );
     try {
       await argosPackInstall(argosPackRequest);
       await queryClient.invalidateQueries({ queryKey: ['argos-language-packs'] });
@@ -147,22 +146,46 @@ export function useDubWorkflowActions({
       console.warn('Could not install Argos language packs:', error);
       toast.error(t('dub.argos_install_failed'));
     } finally {
-      setInstallingArgosPacks(false);
+      argosInstall.setState(() => '');
     }
   };
+  /** Why a dub cannot be generated right now, for a click that would otherwise do nothing. */
+  const generationBlock = () => {
+    if (!code) return t('disabledReason.language_required');
+    if (ttsBlocker !== null)
+      return t(ttsBlocker === 'engine' ? 'engines.none_ready_title' : 'capture.model_loading');
+    return undefined;
+  };
   const executeGeneration = async (regenOnly?: string[]) => {
-    if (!code || ttsBlocker !== null) return;
+    const blocked = generationBlock();
+    if (!code || blocked) {
+      toast.error(blocked);
+      return;
+    }
     if (batchTargets.length <= 1 || regenOnly?.length) {
       await generateDub(target, code, { regenOnly });
       return;
     }
-    if (batchTranslationBlock) return;
+    if (batchTranslationBlock) {
+      toast.error(batchTranslationBlock);
+      return;
+    }
     const skipped = await generateDubBatch(batchTargets, provider?.id);
     if (skipped.length) toast.error(t('dub.multi_lang_skipped', { langs: skipped.join(', ') }));
   };
 
   const generateTargets = (regenOnly?: string[]) => {
-    if (!code || ttsBlocker !== null || busy || session.recovery) return;
+    const blocked =
+      generationBlock() ??
+      (session.recovery
+        ? t('disabledReason.recovery_pending')
+        : busy
+          ? t('disabledReason.generating')
+          : undefined);
+    if (blocked) {
+      toast.error(blocked);
+      return;
+    }
     setGenerationReview({
       options: { regenOnly },
       segments: regenOnly?.length ? session.segments : undefined,
@@ -179,7 +202,9 @@ export function useDubWorkflowActions({
     setGuideDestination('export');
   };
   const selectGuideStep = (step: DubGuideStep) => {
-    if (step === 'audio' && batchTargets.length > 1) {
+    // "Next: Generate audio" opens the generation review, like "Skip to audio".
+    // Once audio exists, one language still opens the step's pane instead.
+    if (step === 'audio' && (batchTargets.length > 1 || guide.nextStep === 'audio')) {
       generateTargets();
       return;
     }

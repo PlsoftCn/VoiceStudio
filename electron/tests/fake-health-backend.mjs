@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
+import { sharingFixtures } from './fake-sharing-fixtures.mjs';
 const diagnosticPolicy = JSON.parse(
   readFileSync(new URL('../../config/diagnostics.json', import.meta.url), 'utf8'),
 );
@@ -65,6 +66,9 @@ function validDiagnosticEvent(value) {
 
 export const DEFAULT_FIXTURES = {
   '/health': { status: 'ok', version: 'native-smoke' },
+  '/api/music/status': { installed: false, bytes: 5000000000, runtime: 'cpu', terms: 'test' },
+  '/engines/sidecar/ace-music-flash/install/status': { installed: false, managed: false },
+  '/system/api-activity': { requests: [] },
   '/setup/status': { models_ready: true, missing: [] },
   '/api/settings/analytics': { available: false, prompted: true, opted_in: false },
   // Route/layout smokes model a returning user who separately kept diagnostics OFF.
@@ -88,10 +92,13 @@ export const DEFAULT_FIXTURES = {
   },
   '/profiles': [],
   '/models': { models: [] },
+  '/api/settings/word-replacements': { entries: [] },
   '/dictation/prefs': { enabled: false, mode: 'toggle', model_id: null },
   '/dictation/models': { engine_available: false, models: [] },
   '/batch/jobs': [],
   '/history': [],
+  // Tools > Voice Changer: optional RVC runtime and singing weights are not configured.
+  '/convert/singing/status': { available: false },
   // Tools > Sound effects: not installed, host unsupported (no NVIDIA GPU in the smoke run).
   '/api/sfx/status': {
     engine_id: 'moss-soundeffect',
@@ -183,6 +190,13 @@ export const DEFAULT_FIXTURES = {
   '/model/loaded': { models: [] },
   '/engines/translation': { active: null, engines: [] },
   '/engines/diarisation': { active: 'off', options: [] },
+  '/engines/omnivoice/runner': {
+    runner: 'pytorch',
+    runners: ['pytorch', 'mlx'],
+    mlx_available: false,
+    mlx_reason: 'not_installed',
+    env_override: false,
+  },
   '/engines/omnivoice-gguf/gpu-offer': {
     eligible: false,
     answer: null,
@@ -302,9 +316,7 @@ export const DEFAULT_FIXTURES = {
     total_vram: 0,
     gpu_active: false,
   },
-  '/system/network/state': {},
-  '/system/sharing/auto-enable': { lan_share: false, tailscale_serve: false },
-  '/system/tailscale/status': {},
+  ...sharingFixtures,
   '/dictation/readiness': { ready: true },
   // HEAD probe for the bundled dictation demo clip shown on the last setup step.
   '/demo_audio/dictation/en_conversational.wav': {},

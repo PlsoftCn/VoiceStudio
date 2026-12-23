@@ -1,3 +1,6 @@
+import type { MediaPlayerInstance } from '@/components/media-player';
+import { NarrationSettings, NarrationReview } from './narration-check';
+import type { Verification } from './longform-session';
 import { readTextFile } from '@shared/utils/readTextFile';
 import { BookOpenTextIcon, ImportIcon, Redo2Icon, Trash2Icon, Undo2Icon } from 'lucide-react';
 import { useStoryHistory } from './story-history';
@@ -9,6 +12,7 @@ import { importToText } from '@shared/utils/importStory';
 import { cueSheetFor } from './cue-sheet';
 import { saveLocalFile } from '@/lib/local-export';
 import { StoryEditor } from './story-editor';
+import { StorySoundtrack } from './story-soundtrack';
 import { StoryCast } from './story-cast';
 import { clearedScriptPatch, scriptSize } from './story-clear';
 import { ConfirmDialog } from '../clone/confirm-dialog';
@@ -27,7 +31,8 @@ import {
   validateScript,
 } from '@shared/utils/audiobookScript';
 import { BookSettings } from './book-settings';
-import { BookBasics } from './book-basics';
+import { SettingsSection } from './settings-section';
+import { BookBasics, BookFormat } from './book-basics';
 import { AudiobookResult, StoriesResultDock } from './longform-result';
 import { useStoryTimeline } from './story-timeline-data';
 import { placeLine } from './story-timeline-model';
@@ -44,7 +49,7 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { GeneratePanel } from './generate-panel';
 import { LongformResultRecovery } from './result-recovery';
-import { generateBlocker } from './generate-blocker';
+import { generateBlocker, longformReadiness } from './generate-blocker';
 import { EngineNotice } from '@/components/engine-notice';
 import { ValidationWarnings, type ScriptWarning } from './validation-warnings';
 import { useProfiles } from '@/hooks/use-profiles';
@@ -70,7 +75,6 @@ export function LongformPage({ mode }: { mode: Mode }) {
   const { t } = useTranslation();
   const session = useLongformSession();
   const ttsOperation = mode === 'stories' ? 'longform' : 'audiobook';
-  const ttsBlocker = useTtsReadiness(ttsOperation);
   const draft = session.drafts[mode];
   const text =
     mode === 'audiobook' ? draft.script : draft.lines.map((line) => line.text).join('\n');
@@ -111,7 +115,10 @@ export function LongformPage({ mode }: { mode: Mode }) {
     (mode === 'stories'
       ? storyVoicesReady(draft, profiles)
       : profiles.some((profile) => profile.id === draft.voice));
-  const { activeTts } = useEngines();
+  const { activeTts, data: engines } = useEngines();
+  const ttsBlocker = longformReadiness(useTtsReadiness(ttsOperation), activeTts?.id);
+  const resultPlayer = useRef<MediaPlayerInstance>(null);
+  const [verification, setVerification] = useState<Verification>('off');
   // Name the engine only when it skips [emotion:] (#3422), so the warning can say so.
   const emotionIgnoredBy =
     activeTts && expressionCaps(activeTts).emotion === 'none'
@@ -142,7 +149,7 @@ export function LongformPage({ mode }: { mode: Mode }) {
     duplicateLexicon: duplicateWords(draft.lexicon),
   });
   const resumeRender = (jobId: string) => void renderLongform(mode, jobId);
-  const startRender = () => void renderLongform(mode);
+  const startRender = () => void renderLongform(mode, undefined, verification);
   // One element, rendered either pinned in the setup pane or, once that is folded away, over the editor.
   const generatePanel = (
     <div className="flex min-h-0 flex-col gap-2">
@@ -156,7 +163,11 @@ export function LongformPage({ mode }: { mode: Mode }) {
         active={session.active !== null}
         disabled={locked || ttsBlocker !== null}
         disabledReason={
-          ttsBlocker !== null ? t('engines.none_ready_title') : t('audiobook.recovery_busy')
+          ttsBlocker === 'cloning'
+            ? t('convert.cloning_required')
+            : ttsBlocker !== null
+              ? t('engines.none_ready_title')
+              : t('audiobook.recovery_busy')
         }
         onResume={resumeRender}
       />
@@ -237,7 +248,8 @@ export function LongformPage({ mode }: { mode: Mode }) {
       </WorkspaceHeader>
       <div className="flex min-h-0 flex-1 @max-[40rem]:flex-col">
         <SecondarySidebar
-          title={t(mode === 'stories' ? 'nav.stories' : 'audiobook.title')}
+          tabsInHeader
+          title={t('dub.project_setup')}
           icon={mode === 'stories' ? AudioLinesIcon : BookOpenTextIcon}
           size="wide"
           variant="controls"
@@ -286,40 +298,77 @@ export function LongformPage({ mode }: { mode: Mode }) {
               onBusy={setImporting}
             />
           )}
-          <ProductionSettings
-            value={draft.overrides}
+          <NarrationSettings
+            mode={verification}
+            onChange={setVerification}
             disabled={locked}
-            onChange={(overrides) => set({ overrides })}
+            remote={engines?.asr?.active === 'openai-compat-asr'}
           />
-          <BookSettings
-            draft={draft}
-            disabled={locked}
-            pronunciation={mode === 'audiobook'}
-            onChange={set}
-            onBusy={setImporting}
-          />
+          {draft.output && (
+            <NarrationReview
+              key={draft.output}
+              disabled={locked || Boolean(blocker)}
+              onPreview={() => void resultPlayer.current?.pause()}
+              onApply={(takes) => void renderLongform(mode, undefined, 'off', takes)}
+              chapters={draft.outputChapters}
+              onPlay={(seconds) => {
+                const player = resultPlayer.current;
+                if (!player) return;
+                player.dispatchEvent(new Event('narration-review'));
+                player.currentTime = seconds;
+                void player.play().catch((error) => setLocalError(describeError(error)));
+              }}
+            />
+          )}
+          <SettingsSection
+            title={t('exportModal.export_options')}
+            meta={t('audiobook.format_' + draft.format)}
+          >
+            <BookFormat draft={draft} disabled={locked} onChange={set} />
+            <ProductionSettings
+              value={draft.overrides}
+              disabled={locked}
+              onChange={(overrides) => set({ overrides })}
+            />
+            <BookSettings
+              draft={draft}
+              disabled={locked}
+              pronunciation={mode === 'audiobook'}
+              onChange={set}
+              onBusy={setImporting}
+            />
+          </SettingsSection>
         </SecondarySidebar>
-        <section className="flex min-w-0 flex-1 flex-col overflow-y-auto">
+        <section className="studio-scrollbar @container/manuscript flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
           {/* Grows to fill the pane but never shrinks below its content: the
               editor keeps its height and the notes below it stay in normal flow,
               so a short window scrolls the pane instead of stacking them. */}
           <div
             className={cn(
-              'mx-auto flex w-full flex-[1_0_auto] flex-col gap-4 px-6 py-5',
+              'mx-auto flex w-full flex-[1_0_auto] flex-col gap-4 px-3 py-4 @min-[33rem]/manuscript:px-6 @min-[33rem]/manuscript:py-5',
               mode === 'stories' ? 'max-w-[112rem]' : 'max-w-6xl',
             )}
           >
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-              <div className="min-w-0 grow basis-64">
-                <h2 className="flex items-center gap-2 text-sm font-medium">
-                  <BookOpenTextIcon className="size-4 text-muted-foreground" />
+              <div className="min-w-0 grow basis-32">
+                <h2 className="flex items-center gap-2.5 text-base font-semibold tracking-tight">
+                  <span
+                    className="grid size-8 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"
+                    aria-hidden="true"
+                  >
+                    {mode === 'stories' ? (
+                      <AudioLinesIcon className="size-4" />
+                    ) : (
+                      <BookOpenTextIcon className="size-4" />
+                    )}
+                  </span>
                   {t('clone.script')}
                   <InfoTip
                     text={t(mode === 'stories' ? 'stories.scriptSubtitle' : 'audiobook.subtitle')}
                   />
                 </h2>
               </div>
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-1 rounded-xl border border-border/50 bg-card/60 p-1">
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -387,7 +436,7 @@ export function LongformPage({ mode }: { mode: Mode }) {
                 />
                 {mode === 'audiobook' && !draft.script.trim() && (
                   <Button
-                    variant="ghost"
+                    variant="secondary"
                     size="sm"
                     title={t('audiobook.load_sample_hint')}
                     disabled={locked}
@@ -400,14 +449,14 @@ export function LongformPage({ mode }: { mode: Mode }) {
               </div>
             </div>
             {mode === 'audiobook' ? (
-              <div className="flex min-h-64 flex-1 flex-col gap-3">
+              <div className="flex min-h-64 flex-1 flex-col rounded-2xl border border-border/60 bg-card/50 transition-colors focus-within:border-primary/45">
                 <AudiobookMarkupToolbar
                   textareaRef={audiobookInput}
                   text={draft.script}
                   disabled={locked}
                   setText={(script) => set({ script })}
                 />
-                <div className="flex min-h-64 flex-1 flex-col gap-3 lg:flex-row">
+                <div className="flex min-h-64 flex-1 flex-col-reverse has-[nav]:flex-col @min-[42rem]/manuscript:has-[nav]:flex-row">
                   <ChapterOutline
                     script={draft.script}
                     caret={scriptCaret}
@@ -419,7 +468,7 @@ export function LongformPage({ mode }: { mode: Mode }) {
                     dir="auto"
                     ref={audiobookInput}
                     aria-label={t('clone.script')}
-                    className="min-h-64 min-w-0 flex-1 resize-none bg-transparent text-base leading-7 outline-none"
+                    className="studio-scrollbar min-h-64 min-w-0 flex-1 resize-none rounded-xl bg-transparent p-4 text-base leading-8 outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/25 @min-[32rem]/manuscript:p-7"
                     value={draft.script}
                     placeholder={t('audiobook.script_placeholder')}
                     disabled={locked}
@@ -445,7 +494,11 @@ export function LongformPage({ mode }: { mode: Mode }) {
                 onImportFile={(file) => void importFile(file)}
               />
             )}
-            <p className="text-xs text-muted-foreground">
+            {draft.output && (
+              <StorySoundtrack key={draft.output} draft={draft} mode={mode} timeline={storyTiming}
+                disabled={locked} onBusy={setImporting} />
+            )}
+            <p className="px-1 text-xs text-muted-foreground tabular-nums">
               {t('audiobook.stats', {
                 count: stats.chapters,
                 words: stats.words,
@@ -487,6 +540,7 @@ export function LongformPage({ mode }: { mode: Mode }) {
               >
                 {mode === 'stories' && (
                   <StoriesResultDock
+                    playerRef={resultPlayer}
                     draft={draft}
                     canSaveCues={downloadableCues !== null}
                     exporting={exporting}
@@ -509,6 +563,7 @@ export function LongformPage({ mode }: { mode: Mode }) {
             )}
             {draft.output && mode === 'audiobook' && (
               <AudiobookResult
+                playerRef={resultPlayer}
                 draft={draft}
                 canSaveCues={downloadableCues !== null}
                 exporting={exporting}

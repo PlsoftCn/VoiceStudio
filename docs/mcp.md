@@ -13,7 +13,7 @@ start once VoiceStudio is open.
 | `generate_speech` | Turns text into WAV by default, using the agent-bound voice unless `profile_id` is supplied. An omitted `language` uses the profile language; explicit `Auto` overrides it. In `files` or `both` mode, `format="opus"` or `"ogg"` provides Ogg/Opus at both `audio_url` and `output_path`; ffmpeg must be installed. Optional `paragraph_gap_ms` (0–5000) and `trim_engine_silence` add narration pauses ([Paragraph gaps](expressive-speech.md#paragraph-gaps)); `[pause 800ms]`, `[slow]`, `[fast]`, `[emphasis]` and `[spell]` in the text work too. |
 | `clone_voice` | reference audio (base64, or a `ref_audio_path` under the base path) → new voice profile. Returns a `profile_id` for use with `generate_speech`. |
 | `describe_voice` | Maps free text to design attributes (gender, age, pitch, style, accent) and reports words it could not map, without saving anything. |
-| `design_voice` | Creates a **design** profile from a matching description and returns its `profile_id` for `generate_speech`. Its stable, fixed-seed identity sample renders while saving, or on first use if the engine is not ready. Descriptions mapping to no attribute are refused. |
+| `design_voice` | Creates a **design** profile from a matching description, saves that description on the profile, and returns its `profile_id` for `generate_speech`. Its stable, fixed-seed identity sample renders while saving, or on first use if the engine is not ready. Descriptions mapping to no attribute are refused. |
 | `transcribe` | audio (base64, or an `audio_path` under the base path) → text (646 languages). |
 | `list_voices` / `list_personalities` / `list_languages` | enumerate what's available. |
 | `check_health` | backend status + active GPU device. |
@@ -162,7 +162,15 @@ To bind this agent to a specific voice, send an
 `X-OmniVoice-Client-Id` header (e.g. `claude-code`). See
 [per-agent voices](#per-agent-voices).
 
-**Agents on another machine:** turn on **Settings → Sharing → Local network**.
+### Sharing with other devices
+
+Open **Settings → Sharing & Remote Access** on the host. Each MCP switch
+takes effect on the running share and persists across restarts. Neither
+switch starts a share or changes its startup preference. Turn both off to
+keep sharing the web UI while using MCP only locally on these listeners.
+
+**Offer MCP over LAN share** is on by default for existing clients.
+Turn on **Local network** to start the PIN-protected share.
 Use the displayed LAN address and share port with `/mcp/`, and send the shown
 access PIN as `X-OmniVoice-Pin`. Use the following HTTP example **only on a
 trusted LAN**: HTTP sends the PIN and MCP traffic without encryption, so a
@@ -181,8 +189,13 @@ url = "http://192.168.1.50:3901/mcp/"
 http_headers = { "X-OmniVoice-Pin" = "123456", "X-OmniVoice-Client-Id" = "codex-cli" }
 ```
 
+If you see several addresses, use one on the same network as your MCP client.
+VoiceStudio lists detected VPN tunnels last, even when a VPN owns the default
+route. The first QR code follows that order. All listed addresses remain available.
+
 VoiceStudio admits its current LAN addresses to the MCP DNS-rebinding guard
-only while PIN-gated sharing is enabled, and removes them when sharing stops.
+only while both LAN sharing and its MCP switch are on. Turning MCP off
+blocks MCP on the share port without changing the PIN or closing the web UI.
 Overlapping enable/disable requests are serialized so a listener or temporary
 MCP allowlist cannot be left behind by competing lifecycle changes.
 The same PIN protects both ordinary API requests and MCP sessions.
@@ -205,12 +218,28 @@ Keep this on a trusted LAN or behind TLS (Tailscale Serve, a reverse proxy
 with HTTPS) — the MCP transport has no additional authentication by default,
 so don't expose it on the open internet.
 
-**Tailscale Serve:** sharing through Tailscale Serve (Settings → Network)
-reaches `/mcp` with this machine's MagicDNS name as the Host, which the guard
-rejects with 421 Invalid Host. Set `OMNIVOICE_MCP_OVER_TAILSCALE=1` to admit
-that name while VoiceStudio's Serve share is on; it is removed when you stop
-the share. It is off by default. Pair it with `OMNIVOICE_MCP_REQUIRE_API_KEY=1`
-(below) so tailnet callers also need the API key.
+**Offer MCP over Tailscale** is off by default. Start private Tailscale Serve
+and enable the switch to use the displayed HTTPS address followed by `/mcp`.
+VoiceStudio admits this node's MagicDNS name while its Serve share is active
+and removes its temporary entries when you stop sharing. A background share
+is detected again at startup. Use private HTTPS and restrict access to
+trusted devices. Never publish MCP through Funnel. VoiceStudio skips
+automatic registration if it detects Funnel on that hostname.
+
+If VoiceStudio cannot read Tailscale status, enabling MCP leaves your
+previous choices intact. Retry once Tailscale responds. You can still turn
+MCP off. Stopping VoiceStudio's background share leaves private foreground
+sessions started outside VoiceStudio under their original owner's control.
+
+If you previously set `OMNIVOICE_MCP_OVER_TAILSCALE=1`, it remains the
+default until you save a Tailscale choice. The switch also recognizes an
+active Serve address already allowed by `OMNIVOICE_MCP_ALLOWED_HOSTS`.
+Turning it off blocks MCP requests to `.ts.net` hosts and leaves the file
+intact. You can remove the old MagicDNS entries after enabling the switch.
+
+For remote clients, configure `OMNIVOICE_API_KEY` and
+[`OMNIVOICE_MCP_REQUIRE_API_KEY=1`](#require-a-bearer-key-for-remote-mounted-mcp),
+then send the key as a Bearer header. Sharing alone does not require that key.
 
 ### stdio (clients that only speak stdio)
 
@@ -249,6 +278,127 @@ configuration uses `backend.mcp_server` in `args` and speaks stdio directly;
 confirmed stdio sessions retain local operator access and may use the configured
 backend key. The `backend.mcp_shim` configuration above forwards to HTTP and
 retains HTTP authentication requirements.
+
+## Hermes: speak every reply
+
+Hermes can read replies aloud through VoiceStudio's [speech API](agentic-voice.md).
+This works independently of MCP and its per-agent voice settings.
+
+1. Keep VoiceStudio running with OmniVoice installed and a saved voice.
+2. In **Edit voice profile**, click **Copy voice ID**. Alternatively, open
+   [the local voice list](http://localhost:3900/v1/audio/voices), find your
+   profile by name and copy its `voice_id`. Skip entries marked `openai_alias`.
+3. Merge this block into `~/.hermes/config.yaml`, replacing the voice ID.
+   If you set `OMNIVOICE_PORT`, replace 3900 in the voice list URL and `base_url` with that port.
+
+```yaml
+tts:
+  provider: "openai"
+  openai:
+    model: "omnivoice"
+    voice: "<your VoiceStudio voice id>"
+    base_url: "http://localhost:3900/v1"
+    api_key: "not-needed-locally"
+```
+
+[Hermes](https://hermesagent.com/docs/user-guide/features/tts) checks for
+credentials when it prepares speech, even with a local URL. Keep the
+placeholder for VoiceStudio's default local settings. It keeps Hermes from
+using an OpenAI key from your environment. If you set `OMNIVOICE_API_KEY`
+in VoiceStudio, use that key instead.
+
+Restart Hermes. In the [CLI](https://hermesagent.com/docs/user-guide/features/voice-mode),
+run `/voice tts` to toggle playback. In Hermes Desktop, turn on **Read replies
+aloud** in the composer. Send a short message to check the voice.
+
+## Claude Code: speak the final reply
+
+A [Stop hook](https://code.claude.com/docs/en/hooks#stop) can read the final
+assistant message after each turn, including any code and sensitive text in
+that message. It sends the message to your local VoiceStudio instance. Use
+headphones if others are nearby. No MCP connection is required.
+
+Keep VoiceStudio running with OmniVoice installed. Install Python 3 and put
+`ffplay` on your PATH. Save the following as `~/.claude/speak.py` and replace
+the [voice ID](#hermes-speak-every-reply). The script uses only Python's
+standard library. It shares a lock file beside the script across sessions so
+one reply finishes playing before the next starts. The file holds no text
+or audio. If VoiceStudio uses a custom port, set `OMNIVOICE_PORT` in the
+environment that launches Claude Code.
+
+```python
+import http.client
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import wave
+from contextlib import closing
+from pathlib import Path
+
+text = (json.load(sys.stdin.buffer).get("last_assistant_message") or "").strip()
+if not text:
+    sys.exit(0)
+
+headers = {"Content-Type": "application/json"}
+if os.environ.get("OMNIVOICE_API_KEY"):
+    headers["Authorization"] = "Bearer " + os.environ["OMNIVOICE_API_KEY"]
+
+def speak(chunk):
+    body = json.dumps({
+        "model": "omnivoice", "voice": "<your VoiceStudio voice id>",
+        "input": chunk, "response_format": "wav"
+    })
+    # Allow for model loading, queueing and synthesis. Never follow redirects.
+    with closing(http.client.HTTPConnection("127.0.0.1", int(os.getenv("OMNIVOICE_PORT") or 3900), timeout=7200)) as client:
+        client.request("POST", "/v1/audio/speech", body, headers)
+        response = client.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"VoiceStudio HTTP {response.status}")
+        audio = response.read()
+    with wave.open(io.BytesIO(audio), "rb") as wav:
+        duration = wav.getnframes() / wav.getframerate()
+    subprocess.run(
+        ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-i", "pipe:0"],
+        input=audio, timeout=duration + 30, check=True
+    )
+
+# SQLite releases the lock even if the hook process exits unexpectedly.
+with closing(sqlite3.connect(Path(__file__).with_suffix(".lock"), timeout=7200)) as lock:
+    lock.execute("BEGIN IMMEDIATE")
+    while text:
+        end = min(len(text), 4096)
+        if end < len(text):
+            space = text.rfind(" ", 2048, end + 1)
+            if space != -1:
+                end = space
+        speak(text[:end])
+        text = text[end:].lstrip()
+```
+
+Merge this entry into `~/.claude/settings.json`. Use the absolute path to the
+script. On Windows you can use `py -3` in place of `python3` and forward
+slashes in the path, for example `C:/Users/you/.claude/speak.py`. Restart
+Claude Code, check `/hooks` and ask for a one-sentence reply. The hook runs
+[in the background](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)
+so you can keep working. Remove the hook to turn playback off.
+
+```json
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "python3 -I \"/absolute/path/to/.claude/speak.py\"",
+        "async": true,
+        "timeout": 14400
+      }]
+    }]
+  }
+}
+```
 
 ## Per-agent voices
 

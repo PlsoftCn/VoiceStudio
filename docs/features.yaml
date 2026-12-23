@@ -39,6 +39,8 @@ tts_engines:
   - id: cosyvoice-gguf
     readme: CosyVoice 3 GGUF
     doc: docs/engines/cosyvoice-gguf.md
+  - id: caramel-2
+    doc: docs/engines/caramel-2.md
   - id: kittentts
     readme: KittenTTS
   - id: mlx-audio
@@ -53,6 +55,8 @@ tts_engines:
     readme: "**IndexTTS 2.5** ⚡"
     doc: docs/engines/indextts.md
   - id: omnivoice-gguf
+  - id: omnivoice-mlx
+    doc: docs/engines/omnivoice-mlx.md
   - id: supertonic3
   - id: moss-tts-v15
     readme: "**MOSS-TTS-v1.5**"
@@ -64,9 +68,11 @@ tts_engines:
     readme: "**Confucius4-TTS**"
     doc: docs/engines/confucius4-tts.md
   - id: qwen3-tts
-    doc: docs/engines/mlx-audio.md
+    doc: docs/engines/qwen3-tts.md
   - id: ming-tts
     doc: docs/engines/ming-tts.md
+  - id: zonos3-small
+    doc: docs/engines/zonos3-small.md
   - id: pockettts
   - id: audiocpp
     doc: docs/engines/audio-cpp.md

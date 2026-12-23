@@ -9,10 +9,10 @@ from services.performance_readiness import inventory_only, package_available, as
 from services.performance_probe import active_asr_selection, selection_ready
 from services.performance_selection import selection_snapshot, unchanged_selection
 
-#: TTS engines whose sampling the performance tiers tune: native OmniVoice and
-#: the same model in its registered crash-isolated sidecar. The one source for
+#: TTS engines whose sampling the performance tiers tune: native OmniVoice,
+#: its MLX runner, and the same model in its registered crash-isolated sidecar. The one source for
 #: the backend gates and the renderer (via ``tts_tiered_engines``).
-TIERED_TTS_ENGINES = frozenset({"omnivoice", "omnivoice-subprocess"})
+TIERED_TTS_ENGINES = frozenset({"omnivoice", "omnivoice-mlx", "omnivoice-subprocess"})
 #: Untiered engines whose own default decode step count differs from the
 #: generic 16 the routes fall back to. omnivoice.cpp decodes 32 MaskGIT steps
 #: by default; filling 16 would halve its quality on every untouched request
@@ -196,7 +196,15 @@ def _faster_whisper_backend() -> str | None:
 
 
 def _dictation_supports_locale(spec, language: str | None) -> bool:
-    if not language or spec.id == "sherpa-whisper-tiny":
+    if spec.id.startswith("custom-"):
+        return False  # An import is only used when selected explicitly.
+    if not language:
+        return True
+    if spec.id.startswith("asr-"):
+        from services.speech_gguf import CATALOG
+
+        return language in CATALOG.get(spec.id, {}).get("language_codes", ())
+    if spec.id == "sherpa-whisper-tiny":
         return True
     if spec.id == "sherpa-parakeet-tdt-v3":
         from services.asr_backend import _PARAKEET_MLX_LANGS
@@ -217,10 +225,11 @@ def _dictation_supports_locale(spec, language: str | None) -> bool:
 def _installed_dictation_models() -> list:
     from services import asr_backend, sherpa_dictation
 
+    from services.sherpa_dictation import picker_specs
     language = asr_backend._locale_language()
     installed = [
         spec
-        for spec in sherpa_dictation.list_specs()
+        for spec in picker_specs()
         if sherpa_dictation.is_installed(spec)
         and not sherpa_dictation.is_demoted(spec.id)
     ]
@@ -554,6 +563,7 @@ def _activate_budgeted_profile(tier: str) -> dict:
             if not unchanged:
                 continue
             if family == "tts":
+                # runner-agnostic on purpose: compares the stored preference, not the runner; generation routes map it with effective_engine_id().
                 if tts_backend.active_backend_id() != engine:
                     # Normal next-use switching releases the outgoing engine.
                     prefs.set_("tts_backend", engine)

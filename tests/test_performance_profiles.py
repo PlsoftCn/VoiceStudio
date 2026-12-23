@@ -252,7 +252,7 @@ def test_tiered_tts_engines_are_registered_omnivoice_runtimes():
     a stale id there silently ignored the speed/quality tier for the sidecar."""
     from services import tts_backend
 
-    assert profiles.TIERED_TTS_ENGINES == {"omnivoice", "omnivoice-subprocess"}
+    assert profiles.TIERED_TTS_ENGINES == {"omnivoice", "omnivoice-mlx", "omnivoice-subprocess"}
     for engine in profiles.TIERED_TTS_ENGINES:
         assert engine in tts_backend._REGISTRY
 
@@ -272,7 +272,7 @@ def test_tier_applies_to_the_omnivoice_sidecar(monkeypatch):
     state = profiles.profile_state()
     assert "tts" in state["applicable_families"]
     assert state["selections"]["tts"]["model"] == "k2-fsa/OmniVoice"
-    assert state["tts_tiered_engines"] == ["omnivoice", "omnivoice-subprocess"]
+    assert state["tts_tiered_engines"] == ["omnivoice", "omnivoice-mlx", "omnivoice-subprocess"]
 
 
 @pytest.fixture
@@ -407,7 +407,7 @@ def _installed_dictation(monkeypatch, *specs):
     from services import asr_backend, sherpa_dictation
 
     monkeypatch.setattr(asr_backend, "_locale_language", lambda: "en")
-    monkeypatch.setattr(sherpa_dictation, "list_specs", lambda: list(specs))
+    monkeypatch.setattr("services.sherpa_dictation.picker_specs", lambda: list(specs))
     monkeypatch.setattr(sherpa_dictation, "is_installed", lambda spec: True)
     monkeypatch.setattr(sherpa_dictation, "is_demoted", lambda model_id: False)
 
@@ -445,3 +445,16 @@ def test_asr_prefers_models_whose_licence_needs_no_prompt(monkeypatch):
     _licence_state(monkeypatch, {open_["repo_id"]})
 
     assert profiles._installed_asr_models() == [("faster-whisper", open_)]
+
+
+def test_native_dictation_profiles_match_language_codes():
+    from services.speech_gguf import CATALOG, spec_for
+
+    supports = profiles._dictation_supports_locale
+    granite = spec_for("asr-granite-5")
+    assert not supports(granite, "hi")
+    assert all(supports(granite, code) for code in ("en", "fr", "de", "es", "pt", "it", "ja"))
+    for mid in CATALOG:
+        spec = spec_for(mid)
+        assert not supports(spec, "zz")
+        assert supports(spec, CATALOG[mid]["language_codes"][0])

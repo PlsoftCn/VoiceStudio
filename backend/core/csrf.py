@@ -148,6 +148,8 @@ CORS_EXPOSED_HEADERS = (
     "Content-Disposition",
     # The share PIN lockout (429) tells the PIN form how long to wait.
     "Retry-After",
+    # The client skips its own failure report for this response.
+    "X-OmniVoice-Failure-Handled",
     "X-Audio-Id",
     "X-Audio-Path",
     "X-Audio-Duration",
@@ -156,6 +158,7 @@ CORS_EXPOSED_HEADERS = (
     "X-OmniVoice-Routing",
     "X-OmniVoice-Routing-Reason",
     "X-OmniVoice-Dropped-Chunks",
+    "X-Speech-Review",
     "X-OmniVoice-Dropped-Text",
     "X-Clean-Filename",
     # Speech API requests carry an ID that matches API Activity and backend logs.
@@ -189,7 +192,7 @@ def origin_allowed(connection) -> bool:
 def cookie_csrf_allowed(connection, *, side_effectful_get: bool = False) -> bool:
     headers = getattr(connection, "headers", None) or {}
     marker = headers.get(CSRF_HEADER, "") if hasattr(headers, "get") else ""
-    if marker != CSRF_VALUE or not origin_allowed(connection):
+    if marker != CSRF_VALUE:
         return False
     method = getattr(connection, "method", None)
     if method is None:
@@ -198,5 +201,14 @@ def cookie_csrf_allowed(connection, *, side_effectful_get: bool = False) -> bool
     method = str(method).upper()
     if side_effectful_get or method in SAFE_HTTP_METHODS:
         fetch_site = headers.get("sec-fetch-site", "") if hasattr(headers, "get") else ""
-        return fetch_site == "same-origin"
-    return True
+        if fetch_site != "same-origin":
+            return False
+        # Browsers omit Origin on a same-origin GET (the Fetch standard only
+        # adds it to CORS-tainted or non-GET/HEAD requests), so the SPA served
+        # by the backend itself never sends one here (#4699). The browser-set
+        # Sec-Fetch-Site plus the custom marker, which a cross-origin page could
+        # only attach after a CORS preflight this API never grants, prove the
+        # request came from this origin. An Origin that IS sent must still match.
+        origin = headers.get("origin", "") if hasattr(headers, "get") else ""
+        return not origin or origin_allowed(connection)
+    return origin_allowed(connection)

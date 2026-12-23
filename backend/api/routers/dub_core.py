@@ -84,6 +84,13 @@ _TRANSCRIBE_RUNS: dict[str, object] = {}
 _ABORT_TIMES: dict[str, float] = {}
 
 
+def _preload_pytorch_tts_asr() -> bool:
+    """Opt-in PyTorch TTS preload for the ASR harvest; never under the MLX runner."""
+    from services.omnivoice_runner import MLX_ENGINE_ID, effective_engine_id
+
+    return should_preload_tts_asr() and effective_engine_id("omnivoice") != MLX_ENGINE_ID
+
+
 def _clear_stale_abort(job_id: str, job: dict, started: float) -> None:
     """Drop the `aborted` a cancelled earlier pass left, not a newer Stop.
 
@@ -303,6 +310,63 @@ def _carry_srt_voice_metadata(
     return merged_segments, clones
 
 
+def _cut_cue_references(audio: str, rows: list[dict], run_dir: str, *,
+                        strict: bool = False, skip: set[str] | None = None) -> dict:
+    """Cut each cue's own clip from the original audio as its voice reference.
+
+    A cue between the clone length limits gets a clip; shorter or longer cues
+    get none and borrow their speaker's best clip at generation (#4720). With
+    ``strict`` a cue past the end of the audio is an error; otherwise it is
+    skipped. Seeks to each cue so a long recording holds one clip in memory.
+    """
+    from services.speaker_clone import MAX_REF_DURATION_S, MIN_SEGMENT_REF_DURATION_S
+
+    refs: dict = {}
+    with sf.SoundFile(audio) as source:
+        for row in rows:
+            key = str(row["id"])
+            start = round(float(row["start"]) * source.samplerate)
+            end = round(float(row["end"]) * source.samplerate)
+            if end > len(source) + round(source.samplerate / 1000):
+                if strict:
+                    raise HTTPException(422, "A subtitle cue extends beyond the original audio.")
+                continue
+            if skip and key in skip:
+                continue
+            duration = round(float(row["end"]) - float(row["start"]), 3)  # Subtitle timestamps use milliseconds.
+            if not MIN_SEGMENT_REF_DURATION_S <= duration <= MAX_REF_DURATION_S:
+                continue
+            source.seek(start)
+            samples = source.read(end - start, dtype="float32", always_2d=True)
+            path = os.path.join(run_dir, f"seg_ref_{key}.wav")
+            _safe_soundfile_write(path, samples.mean(axis=1), source.samplerate)
+            refs[key] = {
+                "ref_audio": path,
+                "source_start": row["start"],
+                "source_end": row["end"],
+                "ref_text": row.get("text_original") or row.get("text") or "",
+                "duration": duration,
+            }
+    return refs
+
+
+def _bind_cue_voices(rows: list[dict], cast_sources: dict) -> None:
+    """Give every unassigned cue its speaker's voice from the original audio.
+
+    Only cues with a clip used to get one, so short cues fell back to the
+    engine's default voice (#4720). Generation clones each cue from its own
+    clip and lets a cue without one borrow its speaker's best clip.
+    """
+    from services.speaker_clone import auto_profile_id
+
+    for row in rows:
+        if row.get("profile_id"):
+            continue
+        speaker = row.get("speaker_id") or "Speaker 1"
+        if speaker in cast_sources:
+            row["profile_id"] = auto_profile_id(speaker)
+
+
 @router.post("/dub/parse-subtitle-text")
 def dub_parse_subtitle_text(req: ParseSubtitleTextRequest):
     """Parse pasted subtitle text into timed cues. Stateless — no job, no I/O.
@@ -385,9 +449,7 @@ async def _paired_subtitle_rows(source, translated):
 async def dub_import_paired_srt(job_id: str, file: UploadFile = File(...),
                                 translated: UploadFile = File(...), target: str = Form(...)):
     """Import corresponding source and translated cues against prepared media."""
-    from services.speaker_clone import (
-        MAX_REF_DURATION_S, MIN_SEGMENT_REF_DURATION_S, auto_profile_id, build_cast_sources,
-    )
+    from services.speaker_clone import build_cast_sources
 
     _safe_lang_or_400(target)
     job = _get_job(job_id)
@@ -404,35 +466,19 @@ async def dub_import_paired_srt(job_id: str, file: UploadFile = File(...),
     def prepare():
         # Seek directly to each cue so long recordings need only one clip in memory.
         run_dir = dub_pipeline.new_reference_run_dir(directory)
-        refs = {}
         try:
-            with sf.SoundFile(audio) as source:
-                for row in rows:
-                    start = round(row["start"] * source.samplerate)
-                    end = round(row["end"] * source.samplerate)
-                    if end > len(source) + round(source.samplerate / 1000):
-                        raise HTTPException(422, "A subtitle cue extends beyond the original audio.")
-                    row["translations"] = {target: row["text"]}
-                    duration = round(row["end"] - row["start"], 3)  # Subtitle timestamps use milliseconds.
-                    if not MIN_SEGMENT_REF_DURATION_S <= duration <= MAX_REF_DURATION_S:
-                        continue
-                    source.seek(start)
-                    samples = source.read(end - start, dtype="float32", always_2d=True)
-                    key = str(row["id"])
-                    path = os.path.join(run_dir, f"seg_ref_{key}.wav")
-                    _safe_soundfile_write(path, samples.mean(axis=1), source.samplerate)
-                    refs[key] = {
-                        "ref_audio": path, "ref_text": row["text_original"], "duration": duration,
-                        "source_start": row["start"], "source_end": row["end"],
-                    }
-                    row["profile_id"] = auto_profile_id(row["speaker_id"])
+            for row in rows:
+                row["translations"] = {target: row["text"]}
+            refs = _cut_cue_references(audio, rows, run_dir, strict=True)
+            sources = build_cast_sources(rows, None, refs)
+            _bind_cue_voices(rows, sources)
             with dub_pipeline._dub_jobs_lock:
                 if _dub_jobs.get(job_id) is not job or segments_revision(job) != revision:
                     raise HTTPException(409, "The source changed during subtitle import.")
                 candidate = dict(job)
                 replace_source_segments(candidate, rows)
                 candidate.update(segment_clones=refs, speaker_clones={},
-                                 cast_sources=build_cast_sources(rows, None, refs))
+                                 cast_sources=sources)
                 previous_run = candidate.pop("ref_run", None)
                 if refs:
                     candidate["ref_run"] = os.path.basename(run_dir)
@@ -509,7 +555,8 @@ async def dub_from_srt(file: UploadFile = File(...), source_lang: Optional[str] 
 
 
 @router.post("/dub/import-srt/{job_id}", dependencies=[Depends(require_admin)])
-async def dub_import_srt(job_id: str, file: UploadFile = File(...)):
+async def dub_import_srt(job_id: str, file: UploadFile = File(...),
+                         subtitles_in_target: bool = Form(False)):
     """Replace `job["segments"]` with timestamps + text parsed from an SRT
     file. Used as a fallback when Whisper mis-transcribes — the user can
     point at their own pre-synced subtitles and skip ASR entirely.
@@ -521,6 +568,7 @@ async def dub_import_srt(job_id: str, file: UploadFile = File(...)):
     job = _get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    revision = segments_revision(job)
     try:
         raw_bytes = await file.read()
     except Exception as e:
@@ -563,39 +611,77 @@ async def dub_import_srt(job_id: str, file: UploadFile = File(...)):
     else:
         segments = result.segments
 
+    from threading import Event
     from services.speaker_clone import build_cast_sources
 
-    # Select the references to keep and save them in one locked step. Selected
-    # outside the lock, they could come from a transcript that a finishing
-    # transcription replaces, and whose reference folder it then deletes,
-    # before this import saves them. Under the lock a render or transcription
-    # finishing meanwhile sees either the old subtitles or all imported ones.
-    with dub_pipeline._dub_jobs_lock:
-        prior_segments = [
-            segment for segment in (job.get("segments") or []) if isinstance(segment, dict)
-        ]
-        segments, segment_clones = _carry_srt_voice_metadata(
-            segments,
-            prior_segments,
-            job.get("segment_clones"),
-            job.get("speaker_clones"),
-        )
-        replace_source_segments(job, segments)
-        job.pop("source_lang_detection_missing", None)
-        job["segment_clones"] = segment_clones
-        # A pooled speaker clone is keyed only by a display label. Replacement
-        # cues can reuse that label without overlapping the original speaker, so
-        # retain matched pooled references as segment-specific clones above and
-        # drop the global map before rebuilding the cast.
-        job["speaker_clones"] = {}
-        if segment_clones:
-            job["cast_sources"] = build_cast_sources(segments, None, segment_clones)
-        else:
-            job.pop("cast_sources", None)
-        # `source_lang` stays whatever the user (or the upload step) set; we
-        # don't try to language-detect off the cue text — that's noisy and the
-        # user usually knows what their .srt is.
-        _save_job(job_id, job)
+    directory = _safe_job_dir(job_id)
+    audio = next((p for p in (job.get("vocals_path"), job.get("audio_path"))
+                  if p and os.path.isfile(p)), None)
+    cancelled = Event()
+
+    def check_current():
+        if cancelled.is_set() or _dub_jobs.get(job_id) is not job or segments_revision(job) != revision:
+            raise HTTPException(409, "The source changed during subtitle import.")
+
+    def prepare(cues: list[dict]) -> list[dict]:
+        # The worker owns cleanup even if the HTTP request is cancelled mid-cut.
+        check_current()
+        run_dir = None
+        try:
+            added = {}
+            if subtitles_in_target is not True and audio and directory and os.path.isdir(directory):
+                try:
+                    run_dir = dub_pipeline.new_reference_run_dir(directory)
+                    added = _cut_cue_references(audio, cues, run_dir)
+                except Exception as exc:
+                    logger.warning("SRT reference extraction failed: %s", scrub_text(str(exc)))
+            with dub_pipeline._dub_jobs_lock:
+                check_current()
+                rows, refs = _carry_srt_voice_metadata(
+                    cues, [row for row in job.get("segments") or [] if isinstance(row, dict)],
+                    job.get("segment_clones"), job.get("speaker_clones"),
+                )
+                previous = {os.path.dirname(path) for path in dub_pipeline._job_reference_paths(job)}
+                for key in set(refs).intersection(added):
+                    # These are private clips never published or leased.
+                    unused = added.pop(key)
+                    try:
+                        os.unlink(unused["ref_audio"])
+                    except OSError:
+                        logger.warning("Could not discard an unused cue clip")
+                refs.update(added)
+                sources = build_cast_sources(rows, None, refs) if refs else {}
+                if refs:
+                    _bind_cue_voices(rows, sources)
+                candidate = dict(job)
+                replace_source_segments(candidate, rows)
+                candidate.update(segment_clones=refs, speaker_clones={})
+                for key in ("source_lang_detection_missing", "cast_sources", "ref_run"):
+                    candidate.pop(key, None)
+                if sources:
+                    candidate["cast_sources"] = sources
+                if added:
+                    candidate["ref_run"] = os.path.basename(run_dir)
+                _save_job(job_id, candidate, strict=True)
+                job.update(candidate)
+                for key in ("source_lang_detection_missing", "cast_sources", "ref_run"):
+                    if key not in candidate:
+                        job.pop(key, None)
+            if directory:
+                root = os.path.normcase(os.path.realpath(os.path.join(directory, dub_pipeline.REFERENCE_RUNS_DIRNAME)))
+                for old_dir in previous:
+                    if os.path.dirname(old_dir) == root:
+                        dub_pipeline.discard_reference_run(old_dir, job)
+            return rows
+        finally:
+            if run_dir:
+                dub_pipeline.discard_reference_run(run_dir, job)
+
+    try:
+        segments = await asyncio.to_thread(prepare, segments)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
     logger.info(
         "Imported %d cue(s) from .srt for job %s (skipped=%d, overlap_shifted=%d, clamped=%d)",
         len(segments), log_safe(job_id), result.skipped_cues, result.dropped_overlaps, clamped,
@@ -2019,7 +2105,7 @@ async def dub_transcribe_stream(
             # Every dub paid load → unload → reload for an attribute that was always
             # None. Load it only when there is actually something to harvest.
             _model = None
-            if should_preload_tts_asr() and preflight_error is None:
+            if _preload_pytorch_tts_asr() and preflight_error is None:
                 # Guard the model load: if it raises, the SSE stream would otherwise die
                 # before emitting any event, and the UI shows a misleading generic
                 # "stream dropped" message instead of the real cause (issue #255).
@@ -2201,15 +2287,19 @@ async def dub_transcribe_stream(
             async for ping in _ping_while(audio_work):
                 yield ping
             audio_np, sr = audio_work.result()
-        except ASRTimeoutError:
+        except ASRTimeoutError as exc:
+            from core import diagnostic_reports
             from core.public_errors import stream_failure
-            yield _sse_event("error", stream_failure("transcription_timeout"))
+            yield _sse_event("error", {**stream_failure("transcription_timeout"),
+                                       **diagnostic_reports.handled_fields(exc)})
             yield _sse_event("done", {})
             return
-        except Exception:
+        except Exception as exc:
             # Terminal error → always emit `done` (see preflight note, #578).
+            from core import diagnostic_reports
             from core.public_errors import stream_failure
-            yield _sse_event("error", stream_failure("transcription_failed"))
+            yield _sse_event("error", {**stream_failure("transcription_failed"),
+                                       **diagnostic_reports.handled_fields(exc)})
             yield _sse_event("done", {})
             return
 
@@ -2240,6 +2330,7 @@ async def dub_transcribe_stream(
         next_seg_id = 0
         chunk_errors: list[str] = []
         chunk_error_codes: list[str] = []
+        chunk_handled: dict = {}
         # Speaker turns from an ASR backend that diarizes inline (FunASR cam++).
         # When present, _diarize() uses them and skips pyannote (Phase 2, #182).
         asr_speaker_turns: list[dict] = []
@@ -2333,7 +2424,9 @@ async def dub_transcribe_stream(
                     yield _sse_event("ping", {})
                 try:
                     part = task.result()
-                except ASRTimeoutError:
+                except ASRTimeoutError as exc:
+                    from core import diagnostic_reports
+                    chunk_handled.update(diagnostic_reports.handled_fields(exc))
                     # Python cannot kill an in-process native transcribe. Do
                     # not swap pools and retry over the still-running call:
                     # concurrent whisperx/CTranslate2 access caused the native
@@ -2455,7 +2548,7 @@ async def dub_transcribe_stream(
             payload = {"detail": detail, "retryable": True}
             if chunk_error_codes:
                 payload["code"] = chunk_error_codes[0]
-            yield _sse_event("error", payload)
+            yield _sse_event("error", {**payload, **chunk_handled})
             yield _sse_event("done", {})
             return
 
@@ -3041,7 +3134,9 @@ async def dub_transcribe_stream(
         except Exception as exc:  # noqa: BLE001 — last-resort stream finalizer
             logger.error("Transcription stream failed unexpectedly (class=%s)", type(exc).__name__)
             from core.public_errors import stream_failure, transcription_failure_code
-            yield _sse_event("error", stream_failure(transcription_failure_code(exc)))
+            from core import diagnostic_reports
+            yield _sse_event("error", {**stream_failure(transcription_failure_code(exc)),
+                                       **diagnostic_reports.handled_fields(exc)})
             yield _sse_event("done", {})
         finally:
             _release_transcription(job_id, _run_token)
@@ -3150,7 +3245,7 @@ async def dub_transcribe(job_id: str, num_speakers: Optional[int] = None):
         # is not preloaded" anyway. Loading ~3 GB to reach a None attribute (and then
         # having offload_tts_for_asr free it) was pure cost.
         _model = None
-        if should_preload_tts_asr():
+        if _preload_pytorch_tts_asr():
             try:
                 _model = await get_model()
             except ModelLicenceNotAccepted:

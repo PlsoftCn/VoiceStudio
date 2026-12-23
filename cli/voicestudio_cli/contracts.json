@@ -215,10 +215,13 @@
       "paragraph_gap_ms",
       "position_temperature",
       "postprocess_output",
+      "review_sources",
       "seed",
+      "selected_takes",
       "text",
       "trim_edges",
       "vary_repeats",
+      "verification",
       "voice_map"
     ],
     "query": [],
@@ -602,6 +605,7 @@
       "slot_fit",
       "speed",
       "timing_strategy",
+      "verify_speech",
       "voice_match"
     ],
     "query": [],
@@ -681,7 +685,8 @@
     "body_required": true,
     "encoding": "multipart/form-data",
     "fields": [
-      "file"
+      "file",
+      "subtitles_in_target"
     ],
     "query": [],
     "required": [
@@ -1033,7 +1038,8 @@
     "encoding": "",
     "fields": [],
     "query": [
-      "text_limit"
+      "text_limit",
+      "music_only"
     ],
     "required": [],
     "required_query": []
@@ -1397,6 +1403,7 @@
     "body_required": true,
     "encoding": "application/json",
     "fields": [
+      "engine",
       "language",
       "profile_id",
       "text"
@@ -1609,9 +1616,12 @@
       "paragraph_gap_ms",
       "position_temperature",
       "postprocess_output",
+      "review_sources",
       "seed",
+      "selected_takes",
       "trim_edges",
       "vary_repeats",
+      "verification",
       "voice_map"
     ],
     "query": [],
@@ -1747,6 +1757,7 @@
     "body_required": true,
     "encoding": "multipart/form-data",
     "fields": [
+      "description",
       "instruct",
       "language",
       "name",
@@ -1780,6 +1791,7 @@
     "body_required": true,
     "encoding": "application/json",
     "fields": [
+      "description",
       "instruct",
       "language",
       "name",

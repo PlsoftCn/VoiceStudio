@@ -79,6 +79,8 @@ import { MAX_MSG_CHARS } from '../shared/utils/bugReportDocument';
 import { availableBackendPort } from './backend-port';
 import { scopedStorage, scopedStorageEnv, type ScopedStorage } from './storage-scope';
 import { legacyStorageEnv } from './legacy-storage';
+import { ENDED_RUNS_ENV, RUN_ID_ENV, recordEndedRun, type BackendRun } from './backend-run-end';
+import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
@@ -734,6 +736,9 @@ function childEnv(
   delete env.PYTHONPATH;
   env.PYTHONUNBUFFERED = '1';
   env.PYTHONUTF8 = '1';
+  // ONNX Runtime reports usage to Microsoft unless told not to before it loads.
+  // Setup checks run Python without the backend's own guard (backend/core).
+  env.ORT_DISABLE_TELEMETRY = '1';
   if (app.isPackaged && !runtimeSetupSupported()) {
     const selectedData = env.OMNIVOICE_DATA_DIR;
     Object.assign(env, bundledRuntimeEnv(backendRoot(), app.getPath('userData')));
@@ -768,6 +773,10 @@ function childEnv(
   // runtime project (absent on updated installs, stale after an update).
   if (app.isPackaged && process.resourcesPath && !env.OMNIVOICE_FRONTEND_DIST?.trim()) {
     env.OMNIVOICE_FRONTEND_DIST = bundledWebUiPath();
+  }
+  // The managed Python project contains backend/ but no packaged executables.
+  if (app.isPackaged && process.resourcesPath) {
+    env.OMNIVOICE_ASR_BIN_DIR = join(process.resourcesPath, 'tools', 'asr');
   }
   // #4051: the managed runtime runs a copy of backend/ staged in the runtime
   // folder, which has no bin/, so the GGUF engine's `<root>/bin` lookup found
@@ -804,6 +813,8 @@ export function setBackendOnlyEnv(vars: Record<string, string | undefined>): voi
     else backendOnlyEnv[key] = value;
   }
 }
+
+const endedRunsFile = (): string => join(app.getPath('userData'), 'backend-ended-runs.json');
 
 export function managedBackendSpawnOptions(
   port: number,
@@ -1311,6 +1322,7 @@ export class BackendSupervisor extends EventEmitter<{
   private child: ChildProcess | null = null;
   /** The last spawned backend's pid: Windows names a crash's faulting module by it. */
   private childPid: number | undefined;
+  private backendRun: BackendRun | null = null;
   private readonly log: string[] = [];
   /** Only the spawned process's own output, for quoting back in failure messages. */
   private readonly childLog: string[] = [];
@@ -2066,8 +2078,8 @@ export class BackendSupervisor extends EventEmitter<{
 
   /**
    * uv prints nothing while a large wheel downloads, so watch its cache for
-   * in-flight bytes: the setup screen names the source host, and a download
-   * that stops receiving data shows as stalled instead of frozen (#3411).
+   * in-flight bytes. Growth keeps the stall watchdog alive (#3411) and is the
+   * byte count on the setup card when uv prints no received/total line (#4836).
    */
   private watchSetupDownloads(gen: number, signal: AbortSignal): () => void {
     const reporter = new SetupDownloadReporter();
@@ -2790,6 +2802,9 @@ export class BackendSupervisor extends EventEmitter<{
       console.log(`[backend] ${fallback}`);
       this.pushLog('out', fallback);
     }
+    const runId = randomUUID();
+    processOptions.env[RUN_ID_ENV] = runId;
+    processOptions.env[ENDED_RUNS_ENV] = endedRunsFile();
     // Per launch: a failed spawn must not leave an older launch's log in place.
     this.launchLog = null;
     const launch: BackendLaunchLog = {
@@ -2818,6 +2833,7 @@ export class BackendSupervisor extends EventEmitter<{
       return;
     }
     this.child = child;
+    this.backendRun = { id: runId, child };
     this.childPid = child.pid;
     this.launchLog = launch;
     if (processOptions.drainFd !== null) {
@@ -3372,6 +3388,11 @@ export class BackendSupervisor extends EventEmitter<{
     }
   }
 
+  /** This app is ending the engine on purpose: its next launch must not call that a crash. */
+  endBackendRun(): void {
+    if (this.backendRun) recordEndedRun(endedRunsFile(), this.backendRun, this.child, this.stage);
+  }
+
   private async killChild(deliberate = false): Promise<void> {
     const child = this.child;
     if (!child || child.pid === undefined || child.exitCode !== null) {
@@ -3382,7 +3403,10 @@ export class BackendSupervisor extends EventEmitter<{
     const exited = new Promise<void>((r) => {
       child.once('exit', () => r());
     });
-    if (deliberate) await this.prepareDeliberateShutdown();
+    if (deliberate) {
+      this.endBackendRun();
+      await this.prepareDeliberateShutdown();
+    }
     if (process.platform === 'win32') {
       spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
         windowsHide: true,

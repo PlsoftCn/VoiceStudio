@@ -4,6 +4,21 @@
 
 [Compact laptop layout](dubbing/workspace-laptop.webp)
 
+## Check generated dialogue
+
+In the timing panel, expand **Advanced** and enable **Retake mismatched lines once**.
+Freshly synthesized lines run individually through the [local speech checks](audio-quality.md#check-a-generated-take)
+before mastering. Automatic casts are checked against the assigned speaker’s shared
+reference, including comparisons against available references among the first
+32 source speakers. The
+first take keeps its line-specific reference. A mismatched line gets one retry
+with the assigned speaker’s shared reference. Explicit source slices and manually
+bound reference clips retain their chosen identity. Only lines with a voice
+reference can be retried. A retry cannot introduce or worsen slot overflow.
+If you change a cue’s duration before resuming a checked render, VoiceStudio
+reviews a fresh take for that window. Reused audio stays unchanged and does
+not count toward the completion score. Checking can increase render time.
+
 ## Start a dub
 
 Open **Dubbing**. The title bar shows the current project beside the page name.
@@ -35,9 +50,15 @@ their divider to give either pane more room. The waveform spans both panes.
 On a smaller screen, **Project setup** opens the source, language and cast
 controls. **Next** below the picture opens the next incomplete step. In Project setup,
 use **Skip to audio generation** when the source, target text and voices are
-ready. After the current audio is generated, use **Skip to export** to open
-the export controls. Both shortcuts only navigate; they do not generate or
-save anything and never skip an unfinished requirement.
+ready, or **Next: Generate audio** below the picture: both open the generation
+review, and nothing is generated until you confirm there. If generation cannot
+start, a message says why. After the current audio is generated, use **Skip to
+export** to open the export controls. Neither shortcut skips an unfinished
+requirement.
+
+On wide screens, choose **Layout → Review** to show the optional review pane.
+It starts hidden and the app remembers your choice. Install missing Argos
+language pairs from the translation panel and check progress in Notifications.
 
 The Transcript toolbar is one row. Type a cue number in the field beside the
 title and press Enter to jump to it. The search icon (or Ctrl+F, Command+F on
@@ -172,7 +193,7 @@ voice is needed to generate speech because subtitles contain no voice reference.
 
 ### Clone from an original and a translated SRT
 
-From **Voice cloning**, choose **Import .srt** to open Dubbing. Select the
+From **Voice cloning**, choose **Dubbing** to open the subtitle workspace. Select the
 original recording, choose the source and target languages, and use the two
 separate **Original SRT** and **Translated SRT** file inputs. With a recording,
 either subtitle file can be selected first. A translated SRT by itself is
@@ -184,9 +205,12 @@ timestamps. Within each file, keep cues in time order without overlaps. Cue numb
 Review both filenames before preparing the project. If you reload after media
 preparation, reselect both SRTs to continue with the existing recording.
 
-VoiceStudio uses the original timestamps and transcript to cut a voice
-reference for each eligible line (3–15 seconds). For other lines, choose a
-saved voice in the editor. You can edit a line, audition it and regenerate it
+For source subtitles, VoiceStudio cuts a reference from the original audio
+for each eligible line (3–15 seconds). Other lines can borrow the speaker's
+best clip. Paired SRTs start with every cue assigned to **Speaker 1**. Check
+the speaker assignments before using those clips. Target-only imports keep
+existing references and do not extract new clips. Choose a saved voice in
+the editor if the reference is missing or belongs to someone else. You can edit a line, audition it and regenerate it
 individually. Once the language has a dubbed track, each line’s **Regenerate
 this segment…** button renders that line and keeps the take; the headphones
 audition is not saved, and **Play generated audio** replays a saved take. Open the line’s **More** menu and choose **Choose take for clip export** to
@@ -394,13 +418,16 @@ modes show icons alone (their names stay in tooltips and for screen readers), fo
 tiles fill as many columns as fit, and wrapping rows replace clipped ones. The inspector follows the
 guide: when the next step settles on a new one (source, text or voice), its
 pane opens, while a running job's temporary step moves nothing. Choosing a guide step
-opens its pane. The Cast tab appears once speakers are known and shows their count;
+opens its pane; choosing the audio step while audio is next opens the generation review. The Cast tab appears once speakers are known and shows their count;
 Timing steps aside while a merged script is in use. Before media is loaded, the main workspace presents the
 three actual steps—upload and transcribe, translate, generate—and hides inactive
 generation actions.
 
 Import .srt replaces the current segment text and timings after source preparation.
 The backend retains voice references only where their timing overlaps the new cues.
+A new cue with no retained reference gets its own clip cut from the original
+audio (3–15 seconds), and every cue whose speaker has a clip starts with that
+speaker's voice from the original audio rather than the default voice.
 Malformed, overlapping, or duration-clamped cue counts remain visible in the sidebar.
 Timestamp millisecond fields longer than three digits are skipped and counted as
 malformed, rather than truncated; one- and two-digit millisecond fields remain accepted.
@@ -634,6 +661,13 @@ with **Voice match → Source slice** the next generation cuts the edited range
 afresh as that line's reference (see `docs/dub-audio-generation.md`). The chosen view is remembered on
 this device.
 
+**Segment timeline** under the preview shows every line on one horizontal
+timeline over the source audio's waveform, for a prepared recording. Drag a
+line's edges to take in a word its clip missed, drag its middle to move it, and
+play a line from its block; zoom in and out or fit the whole recording. The
+button beside the review controls shows or hides it, and the choice is
+remembered on this device.
+
 Segment checkboxes now enable one bulk edit surface without changing the selected
 line. A single operation applies a saved voice, per-segment target
 language reset/override, or deletion to the selection and records one undo step.
@@ -646,6 +680,35 @@ Below 40rem of workspace width, Dubbing stacks its controls above the editor wit
 Global speed/quality changes preserve explicit Dubbing production steps, including settings restored from projects. Unset steps continue to follow the backend's current preset.
 
 NLLB resolves explicit FLORES language/script codes, unambiguous ISO-639-3 codes and common short aliases, including Traditional Chinese. Unsupported or script-ambiguous source, target or per-segment languages are rejected before model loading instead of silently translating to English.
+
+### Track lanes
+
+**Tracks** in the Segment timeline's header adds three lanes under the lines,
+scrolling and zooming with them. The choice is remembered on this device.
+
+| Lane | What it plays | When it is empty |
+| --- | --- | --- |
+| Original voice | The voice separated from the source | The source was not separated |
+| Dubbed voice | The generated voice track of the previewed (or edited) language, one clip per line | That language has not been generated |
+| Background | The separated music and effects | The source was not separated |
+
+Switching Tracks on sounds like the preview did just before: previewing a dub
+starts with **Original voice** muted, previewing **Original** starts with
+**Dubbed voice** muted, and **Background** is muted when the dub preview leaves
+it out. The mix follows a preview switch until you change it.
+
+Once every lane has loaded, the lanes replace the preview's sound and follow its
+play, pause, seek and speed. The preview's own mute and volume control stays
+yours and applies to all lanes. If a lane that should be heard is unavailable,
+the preview keeps playing instead; you can still unmute the other voice to hear
+it over the preview. Each lane has mute and solo. This is listening only:
+exports are not changed. Click a clip to select its line; double-click it, or
+press Enter, to play that line. Arrow keys, Home and End move between clips.
+
+Clips cannot be dragged: a clip is where the rendered speech is, so change a
+line's timing on the line track above and regenerate. A dub that retimes the
+video has a different length from the source, so its lane and the source lanes
+play separately: pick the language or **Original** above the picture.
 
 ### Speech integrity and timing
 
@@ -927,7 +990,10 @@ current audio generated, and audio exported. The steps are one row of icons
 (a check once done, a ring on the next step, a spinner while it runs) with a
 one-word label each; the full name and state are in the tooltip and accessible
 name. The header shows the next step, its how-to in an info tip, and progress as
-n/5. A blocked audio step shows its reason as one warning line.
+n/5. A blocked audio step shows its reason as one warning line. Once the
+target text is ready and only casting is left, **Skip to audio** beside
+Continue opens **Review generation** directly with each line's current voice;
+the Voice step stays available for anyone who wants it.
 It highlights the next action and links back to the relevant controls. Target text requires every spoken line,
 not merely one translation anywhere. Text availability does not claim a human
 review. A prior track or partial take does not certify a current final render;

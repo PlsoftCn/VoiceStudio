@@ -219,6 +219,9 @@ def test_disk_space_preflight_fails_early_with_numbers(monkeypatch):
     assert _step_states(job)["preflight"] == "error"
     # Nothing after preflight ran.
     assert _step_states(job)["fetch_source"] == "pending"
+    assert si._serialize_job(job)["disk_space"] == {
+        "free": 2 * _GIB, "required": (10 + si.MIN_FREE_GB) * _GIB,
+    }
     # The error names what's needed and what's free, so the user can act.
     assert "10.0 GB" in job["error"] and "2.0 GB" in job["error"]
     assert "disk space" in job["remediation"].lower() or "disk space" in job["error"].lower()
@@ -1425,12 +1428,12 @@ def test_verify_probe_runs_in_the_engines_venv_and_compiles(monkeypatch, engine_
 @pytest.mark.parametrize(
     ("family", "platform", "machine", "expected"),
     [
-        ("cuda", "linux", "x86_64", {"moss-tts-v15", "ming-tts", "dots-tts", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice"}),
-        ("cuda", "win32", "AMD64", {"moss-tts-v15", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice"}),
-        ("cpu", "win32", "AMD64", {"pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice"}),
-        ("mps", "darwin", "arm64", {"dots-tts", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice"}),
+        ("cuda", "linux", "x86_64", {"moss-tts-v15", "ming-tts", "dots-tts", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice", "qwen3-tts", "cohere-transcribe"}),
+        ("cuda", "win32", "AMD64", {"moss-tts-v15", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice", "qwen3-tts", "cohere-transcribe"}),
+        ("cpu", "win32", "AMD64", {"pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice", "cohere-transcribe"}),
+        ("mps", "darwin", "arm64", {"dots-tts", "pockettts", "voxcpm2", "moss-tts-nano", "cosyvoice", "cohere-transcribe"}),
         # Intel Mac: PyTorch publishes no build PocketTTS, VoxCPM2,
-        # MOSS-TTS-Nano or CosyVoice can use.
+        # MOSS-TTS-Nano, CosyVoice or Cohere Transcribe 2 can use.
         ("cpu", "darwin", "x86_64", {"dots-tts"}),
     ],
 )
@@ -1439,11 +1442,16 @@ def test_installable_engine_ids_follow_the_host(monkeypatch, family, platform, m
     from core import device_caps
 
     monkeypatch.setattr(si, "_host_family", lambda: family)
+    monkeypatch.setattr(si, "_nvidia_compute_major", lambda: 8)
     monkeypatch.setattr(device_caps, "detect_host_caps", lambda: SimpleNamespace(family=family))
     monkeypatch.setattr(si.sys, "platform", platform)
     monkeypatch.setattr(platform_mod, "machine", lambda: machine)
     # Offered on every host: IndexTTS 2.5, Confucius4, Supertonic-3.
+    # ZONOS3-Small needs a 64 GB Mac: pin a smaller one so no host changes the set.
+    monkeypatch.setattr("engines.zonos3_small._total_memory_bytes", lambda: 16 * 1024 ** 3)
     expected = set(expected) | {"indextts2", "confucius4-tts", "supertonic3"}
+    if (platform, machine) != ("darwin", "x86_64"):
+        expected.add("ace-music-flash")
     if family == "cuda":
         expected.add("moss-soundeffect")
     assert si.installable_engine_ids() == frozenset(expected)
@@ -1479,7 +1487,11 @@ def test_router_maps_unsupported_host_to_409(monkeypatch):
 def test_list_backends_offers_install_only_where_it_can_work(monkeypatch):
     from services import tts_backend
     monkeypatch.setattr(si, "_host_family", lambda: "cpu")
-    monkeypatch.setattr(si.sys, "platform", "win32")
+    # Fake the platform for sidecar_install only. ``si.sys`` is the real ``sys``,
+    # and list_backends() imports every engine: under a global "win32" that is
+    # ~1500 modules (psutil, transformers, …) cached as their Windows variants,
+    # which then fail in every later test on that process.
+    monkeypatch.setattr(si, "sys", SimpleNamespace(**{**vars(sys), "platform": "win32"}))
     rows = {r["id"]: r for r in tts_backend.list_backends()}
     assert rows["confucius4-tts"]["one_click_install"] is True
     assert rows["moss-tts-v15"]["one_click_install"] is False
@@ -1621,7 +1633,11 @@ def test_a_failed_dependency_install_is_repaired_not_reported_installed(monkeypa
 
     def pip_fails(job, argv, *, timeout, env=None, **_kw):
         rc = ok_run(job, argv, timeout=timeout, env=env)
-        return 1 if argv[1:3] == ["pip", "install"] else rc
+        if argv[1:3] != ["pip", "install"]:
+            return rc
+        # Died halfway: the venv is left changed.
+        (si.managed_checkout(spec) / ".venv" / "half-installed.py").write_text("")
+        return 1
 
     # A complete install is healthy.
     monkeypatch.setattr(si, "_run_logged", ok_run)
@@ -2655,3 +2671,12 @@ def test_no_sidecar_takes_the_app_rocm_stack_4760():
     """The shared-stack switch let a spec force a torch its upstream rejects;
     every sidecar now declares its own version instead."""
     assert "uses_rocm_index" not in {f.name for f in dataclasses.fields(si.SidecarSpec)}
+
+
+def test_manifest_progress_counts_finished_and_incomplete_weights(tmp_path):
+    (tmp_path / "model").write_bytes(b"abc")
+    partial = tmp_path / ".cache/huggingface/download/dit"
+    partial.mkdir(parents=True)
+    (partial / "weights.incomplete").write_bytes(b"abcd")
+    (partial / "weights.lock").write_bytes(b"ignored")
+    assert si._manifest_download_bytes(tmp_path, (("model", 3), ("dit/model", 6))) == 7

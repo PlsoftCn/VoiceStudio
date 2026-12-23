@@ -45,8 +45,10 @@ layout resolved per-OS (``Scripts/python.exe`` vs ``bin/python``).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import platform
 import re
 import shutil
 import stat
@@ -63,6 +65,7 @@ from typing import Callable, Iterable, NamedTuple, Optional
 
 from core.config import DATA_DIR, get_engines_dir
 from core.contained_subprocess import OwnedPopen, WindowsJobPopen, spawn_owned
+from engines import ace_music
 
 logger = logging.getLogger("omnivoice.sidecar_install")
 
@@ -196,6 +199,8 @@ class SidecarSpec:
     # Download only these files of the weights repo (huggingface_hub
     # allow_patterns). Empty downloads the whole repository.
     weights_allow_patterns: tuple[str, ...] = ()
+    # Exact files for a platform-specific selection, also checked offline on reuse.
+    weights_manifest: tuple[tuple[str, int], ...] = ()
     # Require the completion marker the import probe writes. Only IndexTTS,
     # installed before the marker existed, opts out.
     requires_install_marker: bool = True
@@ -370,6 +375,48 @@ def _spec_rocm_torch_args(spec: "SidecarSpec") -> Optional[list[str]]:
                            custom=bool(os.environ.get("OMNIVOICE_TORCH_INDEX")))
 
 
+def _rocm_host_requested() -> bool:
+    variant = os.environ.get("OMNIVOICE_TORCH_VARIANT", "").strip().lower()
+    return _host_family() == "rocm" or variant == "rocm"
+
+
+def install_compute_device(engine_id: str) -> str | None:
+    """Device family the one-click install pins into the sidecar venv.
+
+    The Settings install button uses this instead of the host accelerator.
+    It follows the torch arguments ``_step_install_deps`` appends. On Windows
+    a ROCm host still gets the CPU wheel, because ``_rocm_index_url`` is
+    Linux-only (#4827). None when this engine has no installer, or the
+    install leaves torch to upstream's own requirements.
+    """
+    spec = get_spec(engine_id)
+    if spec is None:
+        return None
+    if _spec_rocm_torch_args(spec):
+        return "rocm"
+    if spec.torch_pins:
+        if _host_family() == "cuda":
+            return "cuda"
+        if sys.platform in ("win32", "linux"):
+            return "cpu"
+        return None
+    if spec.cpu_torch_index:
+        return "cpu"
+    if spec.uses_cuda_index and _host_family() == "cuda":
+        return "cuda"
+    # uses_cuda_index engines take a ROCm build from upstream_torch on Linux.
+    # Off Linux that index is absent, and a ROCm host does not add the CUDA
+    # index either, so the unlabelled pin resolves to the CPU wheel.
+    if (
+        sys.platform != "linux"
+        and _rocm_host_requested()
+        and spec.uses_cuda_index
+        and _spec_torch_versions(spec) is not None
+    ):
+        return "cpu"
+    return None
+
+
 def venv_torch_hip(venv_dir: Path) -> Optional[bool]:
     """``True``/``False`` when the venv's torch is/isn't a ROCm build, ``None``
     when that cannot be told (no torch wheel found, unreadable file).
@@ -446,6 +493,18 @@ def _ming_host() -> tuple[bool, str]:
     )
 
 
+def _zonos3_small_host() -> tuple[bool, str]:
+    from engines.zonos3_small import host_support
+
+    return host_support()
+
+
+def _zonos3_small_installed() -> bool:
+    from engines.zonos3_small import own_venv_python
+
+    return own_venv_python() is not None
+
+
 def _no_intel_mac(message: str) -> Callable[[], tuple[bool, str]]:
     """A host gate for an engine whose pinned PyTorch has no Intel Mac build
     (PyTorch stopped publishing macOS x86_64 wheels after 2.2)."""
@@ -455,6 +514,43 @@ def _no_intel_mac(message: str) -> Callable[[], tuple[bool, str]]:
             return False, message
         return True, ""
     return gate
+
+
+def _nvidia_compute_major() -> Optional[int]:
+    """Device 0's CUDA compute-capability major, or None when it can't be read."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_capability(0)[0])
+    except Exception:  # noqa: BLE001 — a probe failure must not break installs
+        pass
+    return None
+
+
+def _qwen3_tts_host() -> tuple[bool, str]:
+    # The engine and its venv's torch run on NVIDIA CUDA only (services.qwen_cuda
+    # gpu_compat); the cu128 index carries the pinned torch for Linux and Windows.
+    # That build has no kernels for pre-Volta cards (Maxwell/Pascal, compute
+    # capability below 7.0), and this engine has no CPU path, so an install there
+    # would report ready while every generation fails.
+    if _host_family() == "cuda" and sys.platform in ("linux", "win32"):
+        major = _nvidia_compute_major()
+        if major is not None and major < 7:
+            return False, (
+                "Qwen3-TTS Base needs an NVIDIA GPU of the Volta generation or "
+                "newer (RTX 20-series and later); its CUDA 12.8 PyTorch has no "
+                "kernels for this card. Pick another engine on this machine."
+            )
+        return True, ""
+    return False, (
+        "Qwen3-TTS Base's one-click install needs an NVIDIA GPU on Linux or "
+        "Windows. On other machines pick another engine (Apple Silicon has the "
+        "MLX Qwen3-TTS models)."
+    )
+
+
+def _own_venv_installed(env_var: str) -> bool:
+    return engine_venv_python(env_var) is not None
 
 
 def _in_app_env(module: str) -> Callable[[], bool]:
@@ -475,6 +571,26 @@ def _in_app_env(module: str) -> Callable[[], bool]:
 _COSYVOICE_REQUIREMENTS = str(
     Path(__file__).resolve().parents[1] / "engines" / "cosyvoice_subprocess" / "requirements.txt"
 )
+
+# Cohere Transcribe 2 Nano's trimmed requirements ship with the app (see that
+# file for why the engine needs its own venv at all).
+_COHERE_TRANSCRIBE_REQUIREMENTS = str(
+    Path(__file__).resolve().parents[1] / "engines" / "cohere_transcribe" / "requirements.txt"
+)
+
+
+def _pyworld_install_args(
+    system: str = sys.platform, machine: str = platform.machine(),
+) -> tuple[str, ...]:
+    """How CosyVoice's environment gets PyWORLD.
+
+    Upstream publishes a Python 3.10 wheel of the release we pin for Windows
+    x64 only. Using it there means no Visual Studio, whose detection fails even
+    on machines that have it (#4853). Everywhere else it is built from source.
+    """
+    if system == "win32" and machine.lower() in ("amd64", "x86_64"):
+        return ("pyworld==0.3.5", "--only-binary", "pyworld")
+    return ("{checkout}/third_party/PyWorld",)
 
 
 SPECS: dict[str, SidecarSpec] = {
@@ -644,6 +760,63 @@ SPECS: dict[str, SidecarSpec] = {
         invalidate=_ming_invalidate,
         installed_probe=_ming_installed,
     ),
+    # ZONOS3-Small: its runtime is an unreleased mlx-audio pull request, so only
+    # the archive of the reviewed commit is fetched (no clone, no branch). The
+    # 40 GB of weights come from the Model Catalogue row, not this install.
+    "zonos3-small": SidecarSpec(
+        engine_id="zonos3-small",
+        display_name="ZONOS3-Small",
+        repo_url="",
+        tarball_url=(
+            "https://github.com/cguldogan/mlx-audio/archive/"
+            "c302cc23438b1d43b7c1b492f33b5b85ce422bee.tar.gz"
+        ),
+        checkout_dirname="mlx-audio-zonos3",
+        env_var="OMNIVOICE_ZONOS3_SMALL_DIR",
+        probe_module="mlx_audio.tts.models.zonos3_small",
+        probe_code="import mlx_audio.tts.models.zonos3_small, psutil, tokenizers",
+        source_revision="c302cc23438b1d43b7c1b492f33b5b85ce422bee",
+        source_required_path="mlx_audio/tts/models/zonos3_small/model.py",
+        venv_args=("--python", "3.11"),
+        # psutil is for the sidecar's free-memory check before loading.
+        install_args=("-e", "{checkout}", "mlx==0.32.4", "psutil"),
+        host_supported=_zonos3_small_host,
+        docs_path="docs/engines/zonos3-small.md",
+        # MLX venv only; the weights are a Model Catalogue download.
+        required_bytes=3 * _GIB,
+        dependency_bytes=2 * _GIB,
+        temporary_free_bytes=2 * _GIB,
+        disk_confidence="estimated",
+        installed_probe=_zonos3_small_installed,
+    ),
+    "ace-music-flash": SidecarSpec(
+        engine_id="ace-music-flash",
+        display_name="ACE Music v1 Flash",
+        repo_url="https://github.com/ACE-Music/ACE-Music-V1-Flash.git",
+        tarball_url="https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/929bfb7546387d5b4a5ef3135612af0c768a3977.tar.gz",
+        checkout_dirname="ACE-Music-V1-Flash",
+        env_var="OMNIVOICE_ACE_MUSIC_DIR",
+        probe_module="acemusic.generate",
+        source_revision="929bfb7546387d5b4a5ef3135612af0c768a3977",
+        source_required_path="acemusic/generate.py",
+        venv_args=("--python", "3.12"),
+        install_args=("-e", "{checkout}[mlx]") if ace_music.MLX else ("-e", "{checkout}", "torch>=2.14"),
+        weights_repo_id=ace_music.REPO,
+        weights_manifest=tuple(ace_music.WEIGHTS),
+        weights_revision="24af681c6be59f85cca8213a898de2e0b854ea04",
+        weights_config_names=("config.json",),
+        weights_allow_patterns=("LICENSE", "LICENSE-APACHE-2.0.txt", "config.json",
+                                "decoder/*", "dit/*", f"{ace_music.LM}/*"),
+        docs_path="docs/engines/ace-music-flash.md",
+        host_supported=_no_intel_mac(
+            "ACE Music v1 Flash needs a PyTorch version that has no Intel Mac build."
+        ),
+        required_bytes=(13 if ace_music.MLX else 21) * _GIB,
+        weights_bytes=sum(size for _, size in ace_music.WEIGHTS),
+        dependency_bytes=(2 if ace_music.MLX else 8) * _GIB,
+        temporary_free_bytes=2 * _GIB,
+        disk_confidence="estimated",
+    ),
     # MOSS-SoundEffect v2.0 (#3577): text to sound effects, not speech. Upstream
     # pins numpy==1.26.4 / transformers==4.57.1 and CUDA 12.8 torch 2.9.0, so it
     # gets its own Python 3.12 venv; the weights are the diffusers-style v2.0
@@ -748,6 +921,37 @@ SPECS: dict[str, SidecarSpec] = {
             "VoxCPM2 needs a PyTorch version that has no Intel Mac build."
         ),
     ),
+    # Qwen3-TTS Base on CUDA (#4694). faster-qwen3-tts pins transformers>=5.15.1
+    # and accelerate==1.12.0 through qwen-tts-hf; the server's newer
+    # transformers fails to load the checkpoint (`_from_auto`), so the engine
+    # gets its own venv instead of shadowing the app's packages. The 4.3 GB
+    # Base checkpoint is its own Model Catalogue row; generation never downloads.
+    "qwen3-tts": SidecarSpec(
+        engine_id="qwen3-tts",
+        display_name="Qwen3-TTS Base (CUDA)",
+        repo_url="",
+        tarball_url="",
+        checkout_dirname="qwen3-tts",
+        env_var="OMNIVOICE_QWEN3_TTS_DIR",
+        probe_module="faster_qwen3_tts",
+        has_source=False,
+        venv_args=("--python", "3.11"),
+        install_args=(
+            "faster-qwen3-tts==0.5.4", "qwen-tts-hf==0.1.1.post1",
+            "transformers==5.15.1", "accelerate==1.12.0",
+        ),
+        torch_pins=("torch==2.10.0", "torchaudio==2.10.0"),
+        host_supported=_qwen3_tts_host,
+        docs_path="docs/engines/qwen3-tts.md",
+        # CUDA torch (~5 GB unpacked) + transformers + gradio/librosa.
+        required_bytes=10 * _GIB,
+        dependency_bytes=8 * _GIB,
+        disk_confidence="estimated",
+        # Only the engine's own venv counts: a manual install in the app's
+        # environment is what this installer replaces, so it must not hide the
+        # Install button (the in-process engine still serves it meanwhile).
+        installed_probe=lambda: _own_venv_installed("OMNIVOICE_QWEN3_TTS_DIR"),
+    ),
     # Upstream is unpinned and its entry point has moved before (#1287), so the
     # install pins a reviewed commit (2026-09-06) and the sidecar drives the
     # runtime that commit ships (moss_tts_nano_runtime.NanoTTSService). Its
@@ -839,7 +1043,7 @@ SPECS: dict[str, SidecarSpec] = {
             ),
         ),
         venv_args=("--python", "3.10"),
-        install_args=("-r", _COSYVOICE_REQUIREMENTS, "{checkout}/third_party/PyWorld"),
+        install_args=("-r", _COSYVOICE_REQUIREMENTS, *_pyworld_install_args()),
         install_revision="rocm-routing-v5",
         torch_pins=("torch==2.7.0", "torchaudio==2.7.0"),
         weights_repo_id="FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
@@ -861,6 +1065,36 @@ SPECS: dict[str, SidecarSpec] = {
         installed_probe=_in_app_env("cosyvoice"),
         host_supported=_no_intel_mac(
             "CosyVoice 3 needs a PyTorch version that has no Intel Mac build."
+        ),
+    ),
+    # Cohere Transcribe 2 Nano (#4814): a pure PyPI engine that
+    # pins its own transformers build, apart from the app's, so the venv
+    # holds only the engine's own dependency set. The weights are NOT fetched
+    # here: they ride the normal Model Catalogue snapshot (models.yaml,
+    # engines: [cohere-transcribe]), which the backend resolves to a local
+    # path and hands the sidecar at spawn.
+    "cohere-transcribe": SidecarSpec(
+        engine_id="cohere-transcribe",
+        display_name="Cohere Transcribe 2 (Nano)",
+        repo_url="",
+        tarball_url="",
+        checkout_dirname="cohere-transcribe",
+        env_var="OMNIVOICE_COHERE_TRANSCRIBE_DIR",
+        probe_module="transformers",
+        probe_code="import transformers, torch",
+        has_source=False,
+        venv_args=("--python", "3.11"),
+        install_args=("-r", _COHERE_TRANSCRIBE_REQUIREMENTS),
+        torch_pins=("torch==2.11.0", "torchaudio==2.11.0"),
+        docs_path="docs/engines/cohere-transcribe-nano.md",
+        # CUDA torch (~5 GB unpacked) + transformers[torch,audio]; weights
+        # come from the Model Catalogue and are not part of this estimate.
+        required_bytes=10 * _GIB,
+        dependency_bytes=8 * _GIB,
+        temporary_free_bytes=8 * _GIB,
+        disk_confidence="estimated",
+        host_supported=_no_intel_mac(
+            "Cohere Transcribe 2 pins a PyTorch version that has no Intel Mac build."
         ),
     ),
 }
@@ -923,6 +1157,71 @@ def managed_checkout(spec: SidecarSpec) -> Path:
     return selected_generation(spec, root, os.environ.get(spec.env_var)) or root / spec.checkout_dirname
 
 
+def _venv_fingerprint(venv_dir: Path) -> Optional[str]:
+    """Digest of every file in the venv (path, size, mtime), bytecode aside.
+
+    Equal digests prove no installed package changed. None when that cannot be
+    told (no venv, unreadable entry).
+    """
+    import hashlib
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    digest = hashlib.sha256()
+    try:
+        for root, dirs, files in os.walk(venv_dir, onerror=fail):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for name in sorted(files):
+                path = os.path.join(root, name)
+                info = os.lstat(path)
+                rel = os.path.relpath(path, venv_dir)
+                digest.update(f"{rel}\0{info.st_size}\0{info.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _set_marker_aside(checkout: Path) -> None:
+    """Keep a valid completion marker, with proof of the venv it vouched for."""
+    fingerprint = _venv_fingerprint(checkout / ".venv")
+    if fingerprint is None:
+        return
+    record = {"marker": (checkout / _INSTALL_COMPLETE_MARKER).read_text(encoding="utf-8"),
+              "venv": fingerprint}
+    (checkout / _PREVIOUS_MARKER).write_text(json.dumps(record), encoding="utf-8")
+
+
+def _restore_marker(checkout: Path) -> bool:
+    """Put a set-aside marker back if the venv is exactly as it was; drop it if
+    not. Also covers an app closed mid-repair."""
+    aside = checkout / _PREVIOUS_MARKER
+    if not aside.is_file():
+        return False
+    restored = False
+    try:
+        record = json.loads(aside.read_text(encoding="utf-8"))
+        if (not (checkout / _INSTALL_COMPLETE_MARKER).is_file()
+                and _venv_python(checkout / ".venv").is_file()
+                and _venv_fingerprint(checkout / ".venv") == record["venv"]):
+            (checkout / _INSTALL_COMPLETE_MARKER).write_text(record["marker"], encoding="utf-8")
+            restored = True
+            logger.info("A repair ended before changing %s; the engine stays installed", checkout.name)
+        else:
+            logger.info("A repair changed %s; it stays marked incomplete", checkout.name)
+        aside.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("Could not restore the previous install marker", exc_info=True)
+    return restored
+
+
+def _recover_interrupted_repair(engine_id: str, checkout: Path) -> None:
+    """:func:`_restore_marker`, unless a repair of this engine is running now."""
+    job = _jobs.get(engine_id)
+    if not (job and job["state"] == "running"):
+        _restore_marker(checkout)
+
+
 def engine_venv_python(env_var: str) -> Optional[Path]:
     """The interpreter of the install *env_var* points at, if it has one.
 
@@ -934,6 +1233,9 @@ def engine_venv_python(env_var: str) -> Optional[Path]:
     if not env_dir:
         return None
     py = _venv_python(Path(env_dir) / ".venv")
+    spec = next((s for s in SPECS.values() if s.env_var == env_var), None)
+    if spec:
+        _recover_interrupted_repair(spec.engine_id, Path(env_dir))
     # The interpreter alone proves nothing: a reinstall that failed partway
     # leaves it behind. The completion marker is written only after the
     # engine's import probe passed in this venv, and removed when a new
@@ -943,7 +1245,6 @@ def engine_venv_python(env_var: str) -> Optional[Path]:
         return None
     # Apply recipe upgrades only to app-managed environments. External source
     # installations keep their own dependency contract and marker format.
-    spec = next((s for s in SPECS.values() if s.env_var == env_var), None)
     if spec and Path(env_dir) == managed_checkout(spec):
         if not _install_marker_valid(spec, Path(env_dir)):
             return None
@@ -1032,6 +1333,32 @@ def _default_uv_cache_root() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "uv"
 
 
+_PACKAGE_STORE_RE = re.compile(r"[\\/]Packages[\\/][^\\/]+[\\/]LocalCache(?:[\\/]|$)", re.I)
+
+
+def _package_store_folder(folder: "Path | str") -> Optional[str]:
+    """Where files written to *folder* really land, when Windows redirects them.
+
+    A Microsoft Store (MSIX) app's new AppData files go into its package folder
+    while junctions keep the unredirected path, which breaks uv's version links
+    and managed Python (#4835). ``None`` for every folder that is not redirected.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        handle, probe = tempfile.mkstemp(dir=folder, prefix=".store-probe-")
+        os.close(handle)
+        try:
+            real = os.path.dirname(os.path.realpath(probe))
+        finally:
+            os.remove(probe)
+    except OSError:
+        return None
+    redirected = _PACKAGE_STORE_RE.search(real) and not _PACKAGE_STORE_RE.search(str(folder))
+    return real if redirected else None
+
+
 def uv_subprocess_env(cache_parent: Path) -> "dict[str, str]":
     """Environment for ``uv`` subprocesses that install into *cache_parent*'s volume.
 
@@ -1060,7 +1387,14 @@ def uv_subprocess_env(cache_parent: Path) -> "dict[str, str]":
     """
     env = dict(os.environ)
     env["UV_NO_CONFIG"] = "1"
-    if _same_volume(cache_parent, _default_uv_cache_root()):
+    # A Store app cannot use uv's default AppData folders either (#4835).
+    store = _package_store_folder(cache_parent)
+    appdata = env.get("APPDATA")
+    redirected = store or (appdata and _package_store_folder(appdata))
+    if redirected:
+        logger.info("Windows redirects AppData for this Store app; keeping uv's files in its own folder")
+        cache_parent = Path(store or cache_parent)
+    elif _same_volume(cache_parent, _default_uv_cache_root()):
         return env
     if not env.get("UV_CACHE_DIR"):  # explicit user choice always wins
         env["UV_CACHE_DIR"] = str(Path(cache_parent) / ".uv-cache")
@@ -1121,7 +1455,7 @@ def disk_free_bytes(path: Path) -> int:
         return 0
 
 
-def disk_space_error(spec: SidecarSpec) -> Optional[str]:
+def disk_space_error(spec: SidecarSpec, *, job: Optional[dict] = None) -> Optional[str]:
     """Actionable message when the estimated remaining install won't fit
     (needs X + headroom Y, have Z — same shape as the model-install guard);
     ``None`` when it fits or the volume can't be probed."""
@@ -1153,6 +1487,9 @@ def disk_space_error(spec: SidecarSpec) -> Optional[str]:
     required = remaining + MIN_FREE_GB * _GIB
     if free >= required:
         return None
+
+    if job is not None:
+        job["disk_space"] = {"required": required, "free": free}
 
     def _gb(n: int) -> str:
         return f"{n / _GIB:.1f} GB"
@@ -1247,13 +1584,14 @@ def _output_shows_disk_full(lines: Iterable[str]) -> bool:
 
 
 # Output a source build prints when no C/C++ compiler is installed. CosyVoice
-# builds PyWORLD from source and dots.tts builds pynini, so on a machine
+# builds PyWORLD from source (except on Windows x64) and dots.tts builds pynini, so on a machine
 # without build tools the one-click install died with only "a network hiccup,
 # re-run" (#3423). Lower-cased substrings from setuptools/distutils, MSVC
 # detection, Xcode's stub tools and meson/CMake.
 _MISSING_COMPILER_MARKERS = (
     "microsoft visual c++ 14.0 or greater is required",
     "unable to find vcvarsall.bat",
+    "unable to find a compatible visual studio installation",
     "xcrun: error: invalid active developer path",
     "no developer tools were found",
     "unable to execute 'gcc'",
@@ -1274,6 +1612,40 @@ def _output_shows_missing_compiler(lines: Iterable[str]) -> bool:
     # required"), so compare with all whitespace collapsed (#4559).
     text = " ".join(" ".join(lines).split()).lower()
     return any(marker in text for marker in _MISSING_COMPILER_MARKERS)
+
+
+# Failures that pass on their own: a dropped connection, a server hiccup, or (on
+# Windows) antivirus / the indexer holding a file that was just written.
+_RETRY_DELAY_S = 3.0
+_TRANSIENT_NETWORK_MARKERS = (
+    "error sending request",
+    "connection reset",
+    "connection closed before",
+    "connection error",
+    "connectionerror",
+    "operation timed out",
+    "read timed out",
+    "error decoding response body",
+    "end of file before message length",
+    "http status server error",
+    "429 too many requests",
+    "dns error",
+)
+_WINDOWS_LOCK_MARKERS = ("(os error 32)", "(os error 5)", "[winerror 32]", "[winerror 5]")
+_NETWORK_REMEDIATION = (
+    "Check your internet connection, VPN or firewall; behind a proxy, set "
+    "HTTPS_PROXY in Settings → Environment. Then re-run the install."
+)
+
+
+def _transient_cause(lines: Iterable[str]) -> Optional[str]:
+    """``"network"``, ``"file-lock"`` or None for a failed step's own output."""
+    text = " ".join(" ".join(lines).split()).lower()
+    if sys.platform == "win32" and any(m in text for m in _WINDOWS_LOCK_MARKERS):
+        return "file-lock"
+    if any(m in text for m in _TRANSIENT_NETWORK_MARKERS):
+        return "network"
+    return None
 
 
 def _missing_compiler_remediation(platform: str = sys.platform) -> str:
@@ -1341,6 +1713,24 @@ def _has_entries(path: Path) -> bool:
         return False
 
 
+def _manifest_download_bytes(root: Path, manifest: tuple[tuple[str, int], ...]) -> int:
+    """Estimate local progress when the Hub callback only reports the initial zero."""
+    total = 0
+    pending = set()
+    for name, size in manifest:
+        try:
+            total += min(size, (root / name).stat().st_size)
+        except OSError:
+            pending.add(Path(name).parent)
+    for folder in pending:
+        try:
+            for part in (root / ".cache/huggingface/download" / folder).glob("*.incomplete"):
+                total += part.stat().st_size
+        except OSError:
+            continue  # A file can be renamed during polling.
+    return total
+
+
 def get_status(engine_id: str) -> dict:
     """Install state + last/current job for one engine. Cheap (file probes)."""
     spec = get_spec(engine_id)
@@ -1351,6 +1741,14 @@ def get_status(engine_id: str) -> dict:
     installed = _healthy(spec, check_rocm=False)
     repair_available = installed and not _healthy(spec)
     checkout = managed_checkout(spec)
+    if spec.weights_manifest and job and job["state"] == "running" and job.get("weights_progress"):
+        total = sum(size for _, size in spec.weights_manifest)
+        done = min(
+            total, _manifest_download_bytes(checkout / spec.weights_subdir, spec.weights_manifest)
+        )
+        job["weights_progress"] = {
+            "filename": "download", "downloaded": done, "total": total, "pct": done / total,
+        }
     env_dir = os.environ.get(spec.env_var)
     return {
         "engine_id": engine_id,
@@ -1406,7 +1804,7 @@ def _healthy(spec: SidecarSpec, *, check_rocm: bool = True) -> bool:
         return _safe_installed(spec)
     if not _source_present(spec, checkout):
         return False
-    if not _venv_python(checkout / ".venv").is_file():
+    if _venv_broken(checkout / ".venv"):
         return False
     if spec.weights_repo_id and not _weights_present(spec):
         return False
@@ -1434,6 +1832,7 @@ def _healthy(spec: SidecarSpec, *, check_rocm: bool = True) -> bool:
 
 def _install_marker_valid(spec: SidecarSpec, checkout: Path) -> bool:
     """Share the completion verdict between inventory and runtime selection."""
+    _recover_interrupted_repair(spec.engine_id, checkout)
     marker = checkout / _INSTALL_COMPLETE_MARKER
     if not spec.install_revision:
         return marker.is_file()
@@ -1713,7 +2112,7 @@ def _step_preflight(spec: SidecarSpec, job: dict) -> None:
             "Install uv from https://docs.astral.sh/uv/ and relaunch VoiceStudio, or "
             "set OMNIVOICE_BUNDLED_UV to the absolute path of a uv binary.",
         )
-    err = disk_space_error(spec)
+    err = disk_space_error(spec, job=job)
     if err:
         raise _StepError(err, "Free up disk space (or move VoiceStudio's data directory "
                               "to a larger volume) and retry.")
@@ -1748,7 +2147,7 @@ def _fetch_main_source(spec: SidecarSpec, job: dict) -> None:
         _log(job, f"Removing incomplete or outdated checkout at {checkout} …")
         _remove_tree(checkout)
 
-    git = shutil.which("git")
+    git = shutil.which("git") if spec.repo_url else None
     if git:
         _log(job, f"Cloning {spec.repo_url} (git, depth 1) …")
         clone_argv = [git, "clone", "--depth", "1"]
@@ -1770,7 +2169,7 @@ def _fetch_main_source(spec: SidecarSpec, job: dict) -> None:
         # Windows leaves a failed clone's .git packs read-only; ignore_errors
         # kept them, and the tarball then landed one folder too deep.
         _remove_tree(checkout)
-    else:
+    elif spec.repo_url:
         _log(job, "git not found — using the source-tarball fallback.")
 
     _fetch_tarball(spec, job, checkout)
@@ -1790,6 +2189,8 @@ _SOURCE_REVISION_MARKER = ".voicestudio_source_revision"
 # download, the venv interpreter existing proves nothing: a dependency
 # install that died halfway leaves one behind.
 _INSTALL_COMPLETE_MARKER = ".voicestudio_install_complete"
+# The marker of a working install while its dependencies are being repaired.
+_PREVIOUS_MARKER = ".voicestudio_install_previous"
 
 
 def _source_layout_ok(spec: SidecarSpec, checkout: Path) -> bool:
@@ -1819,7 +2220,43 @@ def _source_present(spec: SidecarSpec, checkout: Path) -> bool:
     return marker == spec.source_revision
 
 
+_DOWNLOAD_ATTEMPTS = 3
+
+
 def _download_and_extract(job: dict, url: str, dest: Path, work_root: Path, env_var: str) -> None:
+    """:func:`_download_and_extract_once`, retried for transient failures."""
+    import zlib
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        try:
+            return _download_and_extract_once(job, url, dest, work_root, env_var)
+        except Exception as exc:
+            network = isinstance(exc, httpx.TransportError) or (
+                isinstance(exc, httpx.HTTPStatusError)
+                and (exc.response.status_code == 429 or exc.response.status_code >= 500)
+            )
+            # A truncated archive, or a freshly unpacked file still being scanned.
+            damaged = isinstance(exc, (tarfile.ReadError, EOFError, zlib.error))
+            locked = sys.platform == "win32" and isinstance(exc, PermissionError)
+            if not (network or damaged or locked):
+                raise
+            if attempt == _DOWNLOAD_ATTEMPTS:
+                if not network:
+                    raise
+                raise _StepError(
+                    f"Could not download the source from {urlsplit(url).hostname}: "
+                    f"{type(exc).__name__}: {_redact(exc)}",
+                    _NETWORK_REMEDIATION,
+                ) from exc
+            _log(job, f"Source download failed ({type(exc).__name__}); "
+                      f"retry {attempt} of {_DOWNLOAD_ATTEMPTS - 1} …")
+            time.sleep(_RETRY_DELAY_S * attempt)
+
+
+def _download_and_extract_once(job: dict, url: str, dest: Path, work_root: Path, env_var: str) -> None:
     """Download a GitHub source tarball and move its one top-level directory
     to *dest* (no git required).
 
@@ -1973,13 +2410,40 @@ def _existing_venv_compatible(spec: SidecarSpec, py: Path) -> bool:
     return version in accepted
 
 
+def _venv_broken(venv_dir: Path) -> bool:
+    """True when this venv can never run: no interpreter (a half-made venv, or a
+    link to a Python that was removed), or on Windows, where ``python.exe`` is a
+    launcher that outlives it, the base Python in ``pyvenv.cfg`` is gone."""
+    if not _venv_python(venv_dir).is_file():
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        lines = (venv_dir / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "home" and value.strip():
+            try:
+                os.stat(value.strip())
+            except (FileNotFoundError, NotADirectoryError):
+                return True
+            except OSError:
+                return False  # cannot tell: keep it
+    return False
+
+
 def _step_create_venv(spec: SidecarSpec, job: dict) -> None:
     step = _job_step(job, "create_venv")
     checkout = managed_checkout(spec)
     venv_dir = checkout / ".venv"
     py = _venv_python(venv_dir)
-    if py.is_file():
-        if _existing_venv_compatible(spec, py):
+    # ``uv venv`` refuses any existing folder, so a leftover from an interrupted
+    # install has to go first or every later attempt fails the same way.
+    if os.path.lexists(venv_dir):
+        broken = _venv_broken(venv_dir)
+        if not broken and _existing_venv_compatible(spec, py):
             step["state"] = "done"
             step["detail"] = "venv already present"
             _log(job, "Compatible .venv already present — skipping.")
@@ -1990,9 +2454,20 @@ def _step_create_venv(spec: SidecarSpec, job: dict) -> None:
                 "Incompatible Python environment is linked outside its managed checkout.",
                 "Repair the linked environment manually or remove its link, then retry.",
             )
-        _log(job, "Rebuilding incompatible .venv Python environment …")
+        _log(job, "Rebuilding the .venv: it is incomplete or its Python is gone."
+             if broken else "Rebuilding incompatible .venv Python environment …")
         (checkout / _INSTALL_COMPLETE_MARKER).unlink(missing_ok=True)
-        shutil.rmtree(venv_dir)
+        (checkout / _PREVIOUS_MARKER).unlink(missing_ok=True)
+        _remove_tree(venv_dir)
+        if os.path.lexists(venv_dir):
+            time.sleep(_RETRY_DELAY_S)
+            _remove_tree(venv_dir)
+        if os.path.lexists(venv_dir):
+            raise _StepError(
+                f"Could not remove the old environment at {venv_dir}; a file in it is still in use.",
+                "Quit programs using it (including another VoiceStudio or antivirus scan), "
+                "then retry the install.",
+            )
         spec.invalidate()
     uv = _locate_uv()
     _log(job, "Creating managed .venv …")
@@ -2000,11 +2475,19 @@ def _step_create_venv(spec: SidecarSpec, job: dict) -> None:
     # uv_subprocess_env. The cache parent is the shared engines root, so
     # every sidecar engine reuses one cache.
     uv_env = uv_subprocess_env(Path(get_engines_dir(DATA_DIR)))
-    rc = _run_logged(job, [uv, "venv", str(venv_dir), *spec.venv_args],
-                     timeout=_UV_VENV_TIMEOUT_S, env=uv_env)
+    argv = [uv, "venv", str(venv_dir), *spec.venv_args]
+    rc = _run_logged(job, argv, timeout=_UV_VENV_TIMEOUT_S, env=uv_env)
+    cause = _transient_cause(job.get("_last_run_output") or ()) if rc > 0 else None
+    if cause:
+        _log(job, f"uv venv hit a temporary {cause} error; retrying once …")
+        time.sleep(_RETRY_DELAY_S)
+        _remove_tree(venv_dir)
+        rc = _run_logged(job, argv, timeout=_UV_VENV_TIMEOUT_S, env=uv_env)
     if rc != 0 or not py.is_file():
+        network = _transient_cause(job.get("_last_run_output") or ()) == "network"
         raise _StepError(
             f"uv venv failed (exit {rc}) at {venv_dir}.",
+            f"Python could not be downloaded. {_NETWORK_REMEDIATION}" if network else
             "Check the log above for the uv error; free disk space or fix "
             "permissions on the data directory, then re-run the install.",
         )
@@ -2012,6 +2495,22 @@ def _step_create_venv(spec: SidecarSpec, job: dict) -> None:
 
 
 def _step_install_deps(spec: SidecarSpec, job: dict) -> None:
+    """:func:`_install_deps`, keeping a working engine usable if it fails
+    before changing anything."""
+    checkout = managed_checkout(spec)
+    _restore_marker(checkout)  # left by a repair the app was closed during
+    if _venv_python(checkout / ".venv").is_file() and _install_marker_valid(spec, checkout):
+        _set_marker_aside(checkout)
+    try:
+        _install_deps(spec, job)
+    except BaseException:
+        if _restore_marker(checkout):
+            spec.invalidate()
+            _log(job, "The repair changed nothing; the installed engine is still usable.")
+        raise
+
+
+def _install_deps(spec: SidecarSpec, job: dict) -> None:
     """`uv pip install -e <checkout>` into the dedicated venv.
 
     Deliberately NOT `uv sync` — sync would apply the sidecar's lockfile
@@ -2047,7 +2546,7 @@ def _step_install_deps(spec: SidecarSpec, job: dict) -> None:
     job.pop("_last_run_output", None)
     argv = [uv, "pip", "install", "--python", str(py), *target]
     env = uv_subprocess_env(Path(get_engines_dir(DATA_DIR)))
-    rc = _run_uv_install_with_stall_retry(job, argv, env)
+    rc = _run_uv_install(job, argv, env)
     if rc != 0:
         if _output_shows_disk_full(job.get("_last_run_output") or ()):
             raise _StepError(f"uv pip install failed (exit {rc}): no space left on device.",
@@ -2165,6 +2664,28 @@ def _env_without_host(env: "dict[str, str]", host: str) -> "dict[str, str]":
     return out
 
 
+def _run_uv_install(job: dict, argv: list[str], env: "dict[str, str]") -> int:
+    """The stall-guarded install, run once more after a temporary failure.
+
+    Finished wheels stay in uv's cache, so the second run resumes. A network
+    failure against a user's PyPI mirror retries from PyPI, as a stall does.
+    """
+    rc = _run_uv_install_with_stall_retry(job, argv, env)
+    if rc <= 0:  # success, timeout, spawn failure
+        return rc
+    output = list(job.get("_last_run_output") or ())
+    cause = _transient_cause(output)
+    if not cause or _output_shows_disk_full(output) or _output_shows_missing_compiler(output):
+        return rc
+    mirror = _user_index_mirror(env) if cause == "network" else None
+    if mirror:
+        env = _env_without_host(env, mirror)
+    _log(job, f"uv pip install hit a temporary {cause} error; retrying once"
+              f"{f' from PyPI instead of {mirror}' if mirror else ''} …")
+    time.sleep(_RETRY_DELAY_S)
+    return _run_uv_install_with_stall_retry(job, argv, env)
+
+
 def _run_uv_install_with_stall_retry(job: dict, argv: list[str], env: "dict[str, str]") -> int:
     """Run ``uv pip install``; retry a stalled download once, then fail naming the host.
 
@@ -2210,6 +2731,7 @@ def _step_verify(spec: SidecarSpec, job: dict) -> None:
     checkout = managed_checkout(spec)
     py = _venv_python(checkout / ".venv")
     _log(job, f"Verifying `import {spec.probe_module}` inside the venv …")
+    (checkout / _PREVIOUS_MARKER).unlink(missing_ok=True)
     try:
         probe = (
             _expand(spec.probe_code, checkout)
@@ -2263,11 +2785,13 @@ def _weights_present(spec: SidecarSpec) -> bool:
     actual = marker[:2] if len(marker) >= 2 else marker + [""]
     if actual != expected:
         return False
+    if spec.weights_manifest:
+        return not _missing_weight_files(wdir, spec.weights_manifest)
     return _weights_floor_ok(wdir, config_names=spec.weights_config_names)
 
 
 def _missing_weight_files(
-    wdir: Path, expected: "list[tuple[str, int]]",
+    wdir: Path, expected: Iterable[tuple[str, int]],
 ) -> "list[str]":
     """Names of expected files that are absent, empty, or the wrong size.
 
@@ -2378,7 +2902,7 @@ def _step_fetch_weights(spec: SidecarSpec, job: dict) -> None:
         # run, which can report an older local file's size. A failed listing
         # (offline, restricted mirror) is not proof either, so the size floor
         # below remains the documented fallback.
-        expected = hf_revisions.fetch_revision_files(**kwargs)
+        expected = spec.weights_manifest or hf_revisions.fetch_revision_files(**kwargs)
         for attempt in range(2):
             try:
                 snapshot_download(**kwargs)  # nosec B615 — deliberate default-branch policy, see above
@@ -2397,6 +2921,12 @@ def _step_fetch_weights(spec: SidecarSpec, job: dict) -> None:
                         kwargs.pop("endpoint", None)
                     kwargs["token"] = token_for_endpoint(endpoint, _bearer)
                     _log(job, "Download endpoint changed — retrying model weights once.")
+                    continue
+                # A scanner holding a just-written file; network errors are
+                # already retried inside huggingface_hub.
+                if attempt == 0 and _transient_cause((f"{type(exc).__name__}: {exc}",)) == "file-lock":
+                    _log(job, "A downloaded model file was in use; resuming once …")
+                    time.sleep(_RETRY_DELAY_S)
                     continue
                 raise _StepError(
                     f"Model weight download failed: {_redact(exc)}",
@@ -2477,6 +3007,68 @@ def _uv_temp_sizes(cache_dir: Path) -> dict[str, int]:
     return sizes
 
 
+# Prints every path a file of the given process tree has open, one JSON string
+# per line. Run in a child on Windows; see _open_file_paths.
+_OPEN_FILES_SCRIPT = """
+import json, sys
+import psutil
+try:
+    parent = psutil.Process(int(sys.argv[1]))
+    procs = [parent, *parent.children(recursive=True)]
+except (psutil.Error, OSError):
+    procs = []
+for p in procs:
+    try:
+        files = p.open_files()
+    except (psutil.Error, OSError):
+        continue
+    for f in files:
+        print(json.dumps(f.path), flush=True)
+"""
+
+
+def _open_file_paths(pid: int) -> list[str]:
+    """Paths open in *pid*'s process tree; empty when that cannot be told.
+
+    On Windows psutil walks raw system handles, which can fault natively: it
+    ended the whole backend with 0xC0000005 during an engine install (#4861).
+    There it runs in a throwaway child, so a fault only loses one sample.
+    """
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                [sys.executable, "-c", _OPEN_FILES_SCRIPT, str(pid)],
+                capture_output=True, encoding="utf-8", errors="replace",
+                timeout=30, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        paths = []
+        for line in (out or "").splitlines():
+            try:
+                paths.append(str(json.loads(line)))
+            except ValueError:
+                continue  # cut off by a fault mid-line
+        return paths
+    try:
+        import psutil
+    except ImportError:
+        return []
+    try:
+        parent = psutil.Process(pid)
+        procs = [parent, *parent.children(recursive=True)]
+    except (psutil.Error, OSError):
+        return []
+    paths = []
+    for p in procs:
+        try:
+            paths += [f.path for f in p.open_files()]
+        except (psutil.Error, OSError):
+            continue
+    return paths
+
+
 def _uv_temp_entries_open_by(pid: int, cache_dir: Path) -> set[str]:
     """Cache-root ``.tmp*`` entries (normcased names) a file of *pid*'s tree has open.
 
@@ -2485,30 +3077,16 @@ def _uv_temp_entries_open_by(pid: int, cache_dir: Path) -> set[str]:
     has no name (uv's buffered fallback on Linux/macOS) is not listed, so such
     a download is never attributed — and therefore never judged stalled.
     """
-    try:
-        import psutil
-    except ImportError:
-        return set()
     root = os.path.normcase(os.path.realpath(cache_dir)) + os.sep
     owned: set[str] = set()
-    try:
-        parent = psutil.Process(pid)
-        procs = [parent, *parent.children(recursive=True)]
-    except (psutil.Error, OSError):
-        return owned
-    for p in procs:
-        try:
-            files = p.open_files()
-        except (psutil.Error, OSError):
-            continue
-        for f in files:
-            path = os.path.normcase(f.path)
-            if not path.startswith(root):
-                path = os.path.normcase(os.path.realpath(f.path))
-            if path.startswith(root):
-                name = path[len(root):].split(os.sep, 1)[0]
-                if name.startswith(".tmp"):
-                    owned.add(name)
+    for opened in _open_file_paths(pid):
+        path = os.path.normcase(opened)
+        if not path.startswith(root):
+            path = os.path.normcase(os.path.realpath(opened))
+        if path.startswith(root):
+            name = path[len(root):].split(os.sep, 1)[0]
+            if name.startswith(".tmp"):
+                owned.add(name)
     return owned
 
 

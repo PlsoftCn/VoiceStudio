@@ -26,7 +26,11 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { SettingsSection, SettingsRow } from './settings-layout';
 import { ModelBrandMark } from './model-list/model-brand';
 import { type ModelFamily } from './model-family';
-import { useModelCatalogue, type CatalogueModel } from './model-catalogue-query';
+import {
+  useModelCatalogue,
+  type CatalogueModel,
+  type ModelMemoryEstimate,
+} from './model-catalogue-query';
 import { ModelLicense } from './model-license';
 import { largestFittingTier, resolvePerformanceModelPack } from './performance-model-packs';
 import { modelDiskShortfall } from './model-disk-space';
@@ -34,6 +38,7 @@ import { fmtGb } from '@shared/components/settings/models/format';
 import { useModelOps } from './model-list/model-ops';
 import { describeJob } from './model-list/model-job';
 import { ModelActions } from './model-list/model-actions';
+import { MemoryEstimate } from './model-list/model-line';
 import { ModelFailure, ModelGatedAccess } from './model-list/model-notices';
 
 export { SystemRecommendations } from './system-recommendations';
@@ -43,6 +48,7 @@ export interface RecommendedModel {
   label: string;
   role: string;
   size_gb: number;
+  memory_estimate?: ModelMemoryEstimate | null;
   required: boolean;
   installed: boolean;
 }
@@ -71,6 +77,12 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
   const catalogue = useModelCatalogue();
   const jobs = useModelInstallJobs();
   const profile = usePerformanceProfile();
+  // Import support means the native GGUF worker is present on this backend.
+  const dictation = useQuery({
+    queryKey: ['dictation-setup-models'],
+    queryFn: () => apiJson<{ can_import?: boolean }>('/dictation/models'),
+  });
+  const nativeAsr = dictation.data?.can_import === true;
   const recommendations = useQuery({
     queryKey: ['model-recommendations'],
     queryFn: () => apiJson<ModelRecommendations>('/setup/recommendations'),
@@ -92,8 +104,9 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
       profileTier,
       catalogue.data?.disk_free_gb,
       catalogue.data?.disk_headroom_gb,
+      nativeAsr,
     );
-  const pack = resolvePerformanceModelPack(catalogue.data?.models ?? [], tier);
+  const pack = resolvePerformanceModelPack(catalogue.data?.models ?? [], tier, nativeAsr);
   const packRepos = new Set(pack.models.map((model) => model.repo_id));
   const activeJobs =
     jobs.data?.jobs.filter(
@@ -112,9 +125,13 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
 
   const refresh = () =>
     Promise.all(
-      ['model-install-jobs', 'model-catalogue', 'model-recommendations', 'performance-profile'].map(
-        (key) => client.invalidateQueries({ queryKey: [key] }),
-      ),
+      [
+        'model-install-jobs',
+        'model-catalogue',
+        'model-recommendations',
+        'performance-profile',
+        'dictation-setup-models',
+      ].map((key) => client.invalidateQueries({ queryKey: [key] })),
     );
 
   const installPack = async () => {
@@ -155,11 +172,12 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
     }
   };
 
-  if (!catalogue.data || !profile.data)
+  const lookupFailed = catalogue.isError || profile.isError || dictation.isError;
+  if (!catalogue.data || !profile.data || !dictation.data)
     return (
       <div role="status" className="space-y-3 p-4">
-        <p>{t(catalogue.isError || profile.isError ? 'common.error' : 'common.loading')}</p>
-        {(catalogue.isError || profile.isError) && (
+        <p>{t(lookupFailed ? 'common.error' : 'common.loading')}</p>
+        {lookupFailed && (
           <Button variant="outline" onClick={() => void refresh()}>
             {t('common.retry')}
           </Button>
@@ -243,6 +261,12 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
                       model.installed ? 'modelMaintenance.installed' : 'modelMaintenance.download',
                     )}{' '}
                     · {fmtGb(model.size_gb)}
+                    {model.memory_estimate && (
+                      <>
+                        {' '}
+                        · <MemoryEstimate memory={model.memory_estimate} />
+                      </>
+                    )}
                   </span>
                 </span>
                 {active ? (
@@ -334,6 +358,7 @@ export function ModelLibrary({ title, icon }: { title?: string; icon?: LucideIco
                 : 'firstrun.chip_optional',
           )}
         </span>
+        <MemoryEstimate memory={model.memory_estimate} />
         <ModelLicense
           repoId={model.repo_id}
           label={model.label}

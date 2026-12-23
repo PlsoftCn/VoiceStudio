@@ -7,6 +7,8 @@ const mock = vi.hoisted(() => ({
   queryError: false,
   retry: vi.fn(),
   convert: vi.fn(),
+  singing: vi.fn(),
+  singingStatus: vi.fn(async () => ({ available: false })),
   ready: true,
   cloning: true as boolean | null,
   backends: [] as { available: boolean; supports_voice_conversion?: boolean }[],
@@ -29,7 +31,11 @@ vi.mock('@/hooks/use-engines', () => ({
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: React.ReactNode }) => <a>{children}</a>,
 }));
-vi.mock('@/lib/api/convert', () => ({ convertSpeech: mock.convert }));
+vi.mock('@/lib/api/convert', () => ({
+  convertSpeech: mock.convert,
+  convertSinging: mock.singing,
+  fetchSingingStatus: mock.singingStatus,
+}));
 vi.mock('@/hooks/use-recording', () => ({
   useRecording: () => ({ isRecording: false, isStarting: false }),
 }));
@@ -84,14 +90,16 @@ vi.mock('@/components/waveform-player', () => ({
     <div data-testid={source}>{src}</div>
   ),
 }));
-import { ConvertVoice } from './convert-voice';
+import { ConvertVoice, convertSession } from './convert-voice';
 afterEach(() => {
   cleanup();
+  convertSession.reset();
   clearConversion();
   mock.queryError = false;
   mock.ready = true;
   mock.cloning = true;
   mock.backends = [];
+  mock.singingStatus.mockResolvedValue({ available: false });
   vi.clearAllMocks();
 });
 function mount() {
@@ -173,7 +181,7 @@ it('retains source and target when returning from model settings', () => {
   first.unmount();
   mount();
   expect(screen.getByRole('button', { name: 'Alpha' })).toHaveAttribute('aria-pressed', 'true');
-  expect(screen.getByRole('button', { name: 'source.wav' })).toBeInTheDocument();
+  expect(screen.getByRole('status')).toHaveTextContent('source.wav');
   expect(screen.getByRole('button', { name: 'convert.convert' })).toBeEnabled();
 });
 
@@ -208,7 +216,7 @@ it('rechecks engine capability when returning from settings without losing input
   mock.ready = true;
   mount();
   expect(screen.getByRole('button', { name: 'convert.convert' })).toBeEnabled();
-  expect(screen.getByRole('button', { name: 'source.wav' })).toBeInTheDocument();
+  expect(screen.getByRole('status')).toHaveTextContent('source.wav');
 });
 
 it('offers retry instead of model guidance when engine lookup fails', () => {
@@ -368,4 +376,62 @@ it('a video that could not be remuxed shows the converted audio with a note', as
   fireEvent.click(screen.getByRole('button', { name: 'convert.convert' }));
   expect(await screen.findByTestId('convert-result')).toHaveTextContent('/api/audio/a.wav');
   expect(screen.getByText('convert.video_audio_only')).toBeInTheDocument();
+});
+
+it('finishes conversion across tab changes', async () => {
+  let finish!: (value: unknown) => void;
+  mock.convert.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const first = mount();
+  first.upload();
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }));
+  fireEvent.click(screen.getByRole('button', { name: 'convert.convert' }));
+  first.unmount();
+  expect(mock.convert.mock.calls[0][3].aborted).toBe(false);
+  mount();
+  expect(screen.getByText('common.cancel')).toBeTruthy();
+  await act(async () => finish({ id: 'x', audio_url: '/audio/x.wav', text: 'Voice' }));
+  expect(await screen.findByTestId('convert-result')).toBeTruthy();
+});
+
+it('limits the video picker to containers that support replacement', () => {
+  mount();
+  const input = screen.getByLabelText('convert.source_kicker', { selector: 'input' });
+  expect(input.getAttribute('accept')).toContain('.mkv');
+  expect(input.getAttribute('accept')).not.toMatch(/video\/\*|\.avi|\.mpeg/);
+});
+
+it('converts isolated singing without requiring a speech model or saved profile', async () => {
+  mock.singingStatus.mockResolvedValue({ available: true });
+  mock.ready = false;
+  mock.singing.mockResolvedValue({
+    id: 'singing',
+    audio_url: '/audio/singing.wav',
+    text: '',
+    engine: 'rvc',
+  });
+  const { upload } = mount();
+  fireEvent.click(await screen.findByRole('switch', { name: 'convert.singing' }));
+  expect(screen.queryByRole('button', { name: 'Alpha' })).not.toBeInTheDocument();
+  upload('vocals.wav');
+  fireEvent.click(screen.getByRole('button', { name: 'convert.convert' }));
+  expect(await screen.findByTestId('convert-result')).toBeInTheDocument();
+  expect(mock.singing).toHaveBeenCalledWith(
+    expect.objectContaining({ name: 'vocals.wav' }),
+    expect.any(AbortSignal),
+  );
+  expect(mock.convert).not.toHaveBeenCalled();
+});
+
+it('hides singing when the runtime is unavailable', async () => {
+  const { upload } = mount();
+  await waitFor(() => expect(mock.singingStatus).toHaveBeenCalledOnce());
+  expect(screen.queryByRole('switch', { name: 'convert.singing' })).not.toBeInTheDocument();
+  upload();
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }));
+  expect(screen.getByRole('button', { name: 'convert.convert' })).toBeEnabled();
 });

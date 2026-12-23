@@ -251,7 +251,14 @@ and the localhost/127.0.0.1 UI origins. An origin outside these allowed values
 is refused even on loopback or with a valid key. Native clients without an
 `Origin` keep their credential and trusted network paths, except WebSocket
 tickets, which require an allowed origin; browser session cookies also require
-an allowed origin.
+an allowed origin. Browsers send no `Origin` on a same-origin `GET`, so a
+cookie-authenticated `GET` that starts work (such as Diagnostics) is accepted
+from the UI the backend serves itself when it carries the
+`X-VoiceStudio-CSRF: 1` marker and `Sec-Fetch-Site: same-origin`; an `Origin`
+it does send must still be allowed. At a TLS proxy, overwrite incoming `X-Forwarded-Proto` with
+`https` on the TLS listener and enforce HTTPS so the browser receives a
+`Secure` session cookie. Adding an HTTPS origin to `OMNIVOICE_ALLOWED_ORIGINS`
+only allows that origin. It cannot make the cookie secure.
 
 ```
 ws://gpu-box:3900/ws/transcribe?api_key=<key>
@@ -433,7 +440,19 @@ right credential.
 
 Uvicorn applies proxy-header rewrites only for peers in its
 `--forwarded-allow-ips` list (loopback by default), which covers bare-metal
-Tailscale Serve. Docker can present the proxy as a bridge gateway instead.
+Tailscale Serve: its visitors keep their own address, so they are not treated as
+this computer and get no administrator access from it.
+
+> **Warning:** a proxy on the same machine that does not send `X-Forwarded-For`
+> makes every visitor look like this computer, with administrator access and no
+> PIN. Make sure yours sets that header, replacing any value the visitor sent.
+
+Identity headers such as `Tailscale-User-Login` never grant access. A local helper
+that needs administrator routes without holding the API key can share the
+container's network (`docker run --network container:<voicestudio>`) and call
+`http://127.0.0.1:3900`; whatever runs there has full administrator access.
+
+Docker can present the proxy as a bridge gateway instead.
 VoiceStudio's effective-scheme helper also permits a one-way upgrade to HTTPS
 from `X-Forwarded-Proto`; it never uses that header to downgrade HTTPS. This
 supports exact-Origin checks and adds the session cookie's `Secure` attribute
@@ -535,3 +554,9 @@ Gallery browsing and preview requests use the consumption gate. Importing,
 uploading, editing, deleting or copying a gallery voice into a profile requires
 administrator authorization. A share PIN alone does not authorize those
 mutations; server deployments must configure an API key for remote management.
+
+### Gallery audio previews
+
+Archetype and community preview requests can render and cache audio. On a
+remote server, use a consumer credential such as the configured API key
+or share PIN. Anonymous server-mode metadata discovery excludes these requests.

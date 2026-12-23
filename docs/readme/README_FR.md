@@ -59,6 +59,8 @@
   <a href="https://app.voicestudio.sh/?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=project&amp;utm_content=hero-badge"><img src="https://img.shields.io/badge/VoiceStudio%20Cloud-27272a?style=for-the-badge" alt="VoiceStudio Cloud" height="24" /></a>
 </p>
 
+[ACE Music](https://acemusic.ai) v1 Flash · [Installation et conditions du modèle](../../docs/engines/ace-music-flash.md)
+
 <a id="what-you-can-do"></a>
 
 ## Ce que tu peux faire
@@ -150,6 +152,8 @@ Tout ce qui précède est gratuit, tourne sur ton propre matériel et ne demande
 Choisissez votre système, puis développez une méthode d'installation.
 
 Les moteurs GGUF natifs prennent aussi en charge une accélération Vulkan propre à chaque moteur sur les GPU AMD, Intel et NVIDIA ([OmniVoice](../../docs/engines/omnivoice-gguf.md#vulkan-acceleration), [CosyVoice](../../docs/engines/cosyvoice-gguf.md)). OmniVoice GGUF choisit automatiquement le GPU et la taille du modèle sous Windows et Linux. Si une vérification masquée se bloque, la détection Vulkan réessaie avec un résumé natif ; les compilations de bureau Windows et Linux échouent plutôt que de livrer silencieusement une version sans module Vulkan.
+
+Le [clonage de voix sur Radeon](../../docs/engines/omnivoice-gguf.md#checking-vulkan-on-your-machine) fonctionne avec Vulkan sans nécessiter ROCm. Choisissez **Paramètres → Performances → Périphérique de calcul → Auto (recommandé)**, puis **Paramètres → Modèles → OmniVoice (GGUF)**. Téléchargez les poids recommandés si nécessaire, puis lancez **Détails techniques → Autotest**. Avec Vulkan, le résultat indique le nom de la carte graphique utilisée. La version Linux x64 est compilée pour glibc 2.35.
 
 <a id="install-macos"></a>
 
@@ -458,6 +462,8 @@ Les installateurs de bureau et de téléphone se trouvent sur la [dernière vers
 
 Installez en utilisant les options ci-dessus. Ensuite, ouvrez **Clonage vocal**, choisissez une voix ou ajoutez un enregistrement de référence propre, saisissez votre texte et générez. L'application demande avant de télécharger un modèle.
 
+Pour des réactions dans le texte, comme des rires et des chuchotements, choisissez Fish Audio Drama 3. VoiceStudio suggère un fichier de modèle selon la mémoire dédiée du GPU et peut fonctionner sur le CPU avec les GPU plus modestes. Consultez la Fish Audio Community License avant utilisation.
+
 <details>
 <summary><strong>Plus d'options d'installation</strong>: une version spécifique, actuelle principale, désinstaller, depuis la source, avec un agent de codage</summary>
 
@@ -580,3 +586,7 @@ Merci à tous ceux qui envoient du code, des rapports, des traductions et des id
 </p>
 
 <p align="center"><a href="https://discord.gg/bzQavDfVV9"><img src="../../docs/assets/discord-community.svg" alt="Come say hello! Join us on Discord" height="64" /></a></p>
+
+**Avertissement**
+
+Il est strictement interdit aux utilisateurs de VoiceStudio de l'utiliser pour le clonage vocal non autorisé, l'usurpation de voix, la fraude, les escroqueries ou toute autre activité illégale ou contraire à l'éthique. Tous les utilisateurs doivent veiller au plein respect des lois et réglementations locales et des normes éthiques applicables. Les développeurs déclinent toute responsabilité en cas de mauvaise utilisation de VoiceStudio, prônent un développement et un usage responsables de l'IA et encouragent la communauté à respecter les principes de sécurité et d'éthique dans la recherche et les applications de l'IA.
