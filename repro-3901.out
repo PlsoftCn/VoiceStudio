@@ -1,0 +1,11 @@
+INFO:     127.0.0.1:64668 - "GET /health HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:64672 - "GET /health HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:64674 - "GET /health HTTP/1.1" 503 Service Unavailable
+No language specified, language will be first be detected for each audio file (increases inference time).
+>>Performing voice activity detection using Pyannote...
+Model was trained with pyannote.audio 0.0.1, yours is 3.4.0. Bad things might happen unless you revert pyannote.audio to 0.x.
+Model was trained with torch 1.10.0+cu102, yours is 2.10.0+cpu. Bad things might happen unless you revert torch to 1.x.
+Detected language: zh (1.00) in first 30s of audio...
+[WinError 10060] 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。
+Error loading model from huggingface, check https://huggingface.co/models for finetuned wav2vec2.0 models
+INFO:     127.0.0.1:64686 - "POST /transcribe HTTP/1.1" 200 OK

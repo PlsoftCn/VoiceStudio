@@ -1,0 +1,238 @@
+$ node scripts/dev.mjs
+[33m[INEFFECTIVE_DYNAMIC_IMPORT] src/main/replace-file.ts is dynamically imported by src/main/compute-device-pref.ts, src/main/setup-log.ts but also statically imported by src/main/ipc.ts, dynamic import will not move module into another chunk.
+[39m
+[backend] INFO:     Started server process [36352]
+[backend] INFO:     Waiting for application startup.
+[backend] 2026-12-15 07:26:08,908 INFO [omnivoice.api] Startup watchdog armed: thread dump if startup exceeds 300s (#632).
+[backend] INFO:     Application startup complete.
+[backend] INFO:     Uvicorn running on http://127.0.0.1:3900 (Press CTRL+C to quit)
+[backend] 2026-12-15 07:26:10,675 INFO [omnivoice.api] Published 2 media-tool directories on PATH so dependencies can find ffmpeg/ffprobe (#1256)
+[window] empty renderer; reload 1/3
+[backend] 2026-12-15 07:26:30,314 INFO [omnivoice.hf_progress] hf_progress: installed tqdm patch on huggingface_hub.utils.tqdm
+[backend] 2026-12-15 07:26:35,819 INFO [omnivoice.setup.models] Loaded 47 models from D:\GtHbProj\VoiceStudio\backend\config\models.yaml
+[backend] 2026-12-15 07:26:40,736 INFO [omnivoice.model] downloads: Xet disabled → legacy LFS (hf_xet 1.6.0 installed=True), high_perf=False
+[backend] 2026-12-15 07:26:44,464 WARNING [omnivoice.loop_stall] Event loop has not run for 4.1s; /health cannot answer. Stacks of all threads follow - the main thread's frame is the blocking call.
+[backend] Thread 0x0000555c (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\concurrent\futures\thread.py", line 81 in _worker
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x000052b0 (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\concurrent\futures\thread.py", line 81 in _worker
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Current thread 0x00003818 (most recent call first):
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\loop_stall_monitor.py", line 50 in _dump_threads
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\loop_stall_monitor.py", line 75 in _run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x00004a64 (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 331 in wait
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 629 in wait
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\diagnostic_reports.py", line 997 in _run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x00008218 (most recent call first):
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\parent_liveness.py", line 83 in _watch_parent_pipe_handle
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x0000664c (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 327 in wait
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\nonblocking_stdio.py", line 103 in _pump
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x0000395c (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 327 in wait
+[backend] File "D:\GtHbProj\VoiceStudio\backend\core\nonblocking_stdio.py", line 103 in _pump
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 982 in run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1045 in _bootstrap_inner
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\threading.py", line 1002 in _bootstrap
+[backend] Thread 0x000026b4 (most recent call first):
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\pathlib.py", line 1013 in stat
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\pathlib.py", line 1267 in is_file
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\jsonschema_specifications\_core.py", line 33 in _schemas
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\referencing\_core.py", line 389 in __rmatmul__
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\jsonschema_specifications\__init__.py", line 11 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\jsonschema\validators.py", line 19 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\jsonschema\__init__.py", line 16 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\server\lowlevel\server.py", line 80 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\server\lowlevel\__init__.py", line 1 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap>", line 1126 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\server\fastmcp\server.py", line 57 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\server\fastmcp\__init__.py", line 7 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\server\__init__.py", line 1 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap>", line 1126 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\mcp\__init__.py", line 4 in <module>
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap_external>", line 940 in exec_module
+[backend] File "<frozen importlib._bootstrap>", line 690 in _load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1147 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap>", line 1126 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "<frozen importlib._bootstrap>", line 241 in _call_with_frames_removed
+[backend] File "<frozen importlib._bootstrap>", line 1126 in _find_and_load_unlocked
+[backend] File "<frozen importlib._bootstrap>", line 1176 in _find_and_load
+[backend] File "D:\GtHbProj\VoiceStudio\backend\mcp_server.py", line 652 in _ensure_mcp
+[backend] File "D:\GtHbProj\VoiceStudio\backend\mcp_server.py", line 837 in create_mcp_server
+[backend] File "D:\GtHbProj\VoiceStudio\backend\mcp_server.py", line 1712 in mount_mcp
+[backend] File "D:\GtHbProj\VoiceStudio\backend\main.py", line 924 in _phase_a_finalize
+[backend] File "D:\GtHbProj\VoiceStudio\backend\main.py", line 1088 in _deferred_startup
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\events.py", line 84 in _run
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\base_events.py", line 1936 in _run_once
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\base_events.py", line 608 in run_forever
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\windows_events.py", line 321 in run_forever
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\base_events.py", line 641 in run_until_complete
+[backend] File "~\AppData\Roaming\uv\python\cpython-3.11.14-windows-x86_64-none\Lib\asyncio\runners.py", line 118 in run
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\uvicorn\_compat.py", line 30 in asyncio_run
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\uvicorn\server.py", line 77 in run
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\uvicorn\main.py", line 621 in run
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\uvicorn\main.py", line 440 in main
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\click\core.py", line 907 in invoke
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\click\core.py", line 1353 in invoke
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\click\core.py", line 1490 in main
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\click\core.py", line 1569 in __call__
+[backend] File "D:\GtHbProj\VoiceStudio\.venv\Lib\site-packages\uvicorn\__main__.py", line 4 in <module>
+[backend] File "<frozen runpy>", line 88 in _run_code
+[backend] File "<frozen runpy>", line 198 in _run_module_as_main
+[backend] 2026-12-15 07:26:45,112 INFO [omnivoice.mcp] MCP app mounted at /mcp
+[backend] 2026-12-15 07:26:45,185 INFO [omnivoice.api] No web UI build at D:\GtHbProj\VoiceStudio\backend\..\frontend\dist; "/" serves an explanation to other devices.
+[backend] 2026-12-15 07:26:45,659 INFO [mcp.server.streamable_http_manager] StreamableHTTP session manager started
+[backend] 2026-12-15 07:26:45,668 INFO [omnivoice.api] MCP server mounted at /mcp
+[backend] 2026-12-15 07:26:45,808 INFO [omnivoice.api] Deferred startup complete — all routes live.
+[backend] INFO:     127.0.0.1:54953 - "WebSocket /ws/events" [accepted]
+[backend] INFO:     connection open
+[backend] 2026-12-15 07:26:46,283 INFO [omnivoice.events] WS client connected (1 total)
+[backend] 2026-12-15 07:26:46,874 INFO [services.diarization_runtime] Sortformer model not found at its pinned revision (LocalEntryNotFoundError)
+[backend] 2026-12-15 07:27:00,816 INFO [services.diarization_runtime] Sortformer model not found at its pinned revision (LocalEntryNotFoundError)
+[backend] 2026-12-15 07:27:23,685 INFO [omnivoice.watermark] Watermark prefetch skipped: AudioSeal checkpoint is not cached
+[backend] 2026-12-15 07:27:27,532 INFO [omnivoice.asr] faster-whisper loading Systran/faster-whisper-large-v3 on cpu (int8)
+[backend] 2026-12-15 07:27:40,627 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmp268_pqp4.wav (word_timestamps=True)
+[backend] 2026-12-15 07:27:41,122 INFO [faster_whisper] Processing audio with duration 05:00.000
+[backend] 2026-12-15 07:27:43,041 INFO [faster_whisper] VAD filter removed 00:55.248 of audio
+[backend] 2026-12-15 07:27:57,364 INFO [faster_whisper] Detected language 'zh' with probability 0.96
+[backend] 2026-12-15 07:29:14,207 INFO [omnivoice.endpoint_race] HF endpoint race: picked https://hf-mirror.com (reachable=True, latency=1360.0ms) from [('https://hf-mirror.com', True, 1360.0), ('https://huggingface.co', False, None)]
+[backend] 2026-12-15 07:29:30,259 INFO [omnivoice.api] Startup performance selections reconciled: {'tts': {'engine': 'omnivoice', 'model': 'k2-fsa/OmniVoice', 'label': 'OmniVoice'}, 'asr': {'engine': 'faster-whisper', 'model': 'Systran/faster-whisper-large-v3', 'label': None}, 'dictation': {'engine': 'offline-whisper', 'model': 'sherpa-whisper-tiny', 'label': 'Whisper Tiny'}}
+[backend] 2026-12-15 07:29:30,319 INFO [omnivoice.endpoint_race] HF endpoint race: picked https://hf-mirror.com (reachable=True, latency=1000.0ms) from [('https://hf-mirror.com', True, 1000.0), ('https://huggingface.co', False, None)]
+[backend] 2026-12-15 07:29:30,374 WARNING [omnivoice.prefs] prefs.json unreadable (PermissionError); treating as empty
+[backend] 2026-12-15 07:29:30,447 INFO [omnivoice.model] Preloading TTS model in background…
+[backend] 2026-12-15 07:30:58,122 INFO [omnivoice.model] Importing PyTorch & VoiceStudio runtime…
+[backend] 2026-12-15 07:30:58,142 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=220.49s, duration=288.8s, mode=accurate, refined=False
+[backend] 2026-12-15 07:30:58,334 INFO [omnivoice.model] Loading VoiceStudio model on device: cpu
+[backend] 2026-12-15 07:30:58,350 INFO [omnivoice.model] PyTorch Whisper preload skipped; ASR will load on demand.
+[backend] Loading weights:   0%|          | 0/313 [00:00<?, ?it/s]
+[backend] Loading weights:   1%|1         | 4/313 [00:00<01:07,  4.59it/s]
+[backend] Loading weights:   7%|7         | 22/313 [00:00<00:09, 29.13it/s]
+[backend] Loading weights:  12%|#2        | 39/313 [00:01<00:05, 52.39it/s]
+[backend] Loading weights:  18%|#7        | 56/313 [00:01<00:03, 74.26it/s]
+[backend] Loading weights:  24%|##3       | 74/313 [00:01<00:02, 95.44it/s]
+[backend] Loading weights:  29%|##8       | 90/313 [00:01<00:03, 63.04it/s]
+[backend] Loading weights:  35%|###5      | 110/313 [00:01<00:02, 84.58it/s]
+[backend] Loading weights:  41%|####      | 128/313 [00:01<00:01, 100.74it/s]
+[backend] Loading weights:  48%|####7     | 149/313 [00:02<00:01, 121.42it/s]
+[backend] Loading weights:  53%|#####3    | 166/313 [00:02<00:01, 131.53it/s]
+[backend] Loading weights:  59%|#####8    | 184/313 [00:02<00:00, 139.81it/s]
+[backend] Loading weights:  65%|######5   | 204/313 [00:02<00:00, 153.96it/s]
+[backend] Loading weights:  71%|#######   | 222/313 [00:02<00:00, 160.12it/s]
+[backend] Loading weights:  77%|#######6  | 240/313 [00:02<00:00, 160.64it/s]
+[backend] Loading weights:  83%|########3 | 260/313 [00:02<00:00, 165.06it/s]
+[backend] Loading weights:  90%|########9 | 281/313 [00:02<00:00, 172.07it/s]
+[backend] Loading weights:  96%|#########5| 300/313 [00:02<00:00, 175.42it/s]
+[backend] Loading weights: 100%|##########| 313/313 [00:02<00:00, 106.16it/s]
+[backend] Loading weights:   0%|          | 0/527 [00:00<?, ?it/s]
+[backend] Loading weights:  20%|##        | 107/527 [00:00<00:00, 997.58it/s]
+[backend] Loading weights:  39%|###9      | 207/527 [00:00<00:00, 652.10it/s]
+[backend] Loading weights:  53%|#####2    | 279/527 [00:00<00:00, 551.06it/s]
+[backend] Loading weights:  69%|######8   | 363/527 [00:00<00:00, 633.77it/s]
+[backend] Loading weights:  82%|########1 | 432/527 [00:00<00:00, 609.39it/s]
+[backend] Loading weights:  94%|#########4| 497/527 [00:00<00:00, 566.12it/s]
+[backend] Loading weights: 100%|##########| 527/527 [00:00<00:00, 591.63it/s]
+[backend] 2026-12-15 07:31:07,738 INFO [omnivoice.model] VoiceStudio model loaded successfully.
+[backend] 2026-12-15 07:31:07,766 INFO [omnivoice.model] Preload complete — model ready.
+[backend] 2026-12-15 07:31:07,810 INFO [omnivoice.api] Capture ASR backend selected: sherpa-onnx-asr
+[backend] 2026-12-15 07:31:19,680 INFO [services.diarization_runtime] Sortformer model not found at its pinned revision (LocalEntryNotFoundError)
+[backend] 2026-12-15 07:31:33,825 INFO [services.diarization_runtime] Sortformer model not found at its pinned revision (LocalEntryNotFoundError)
+[backend] 2026-12-15 07:35:40,283 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmpzi7fbltj.wav (word_timestamps=True)
+[backend] 2026-12-15 07:35:40,805 INFO [faster_whisper] Processing audio with duration 05:00.000
+[backend] 2026-12-15 07:35:41,838 INFO [faster_whisper] VAD filter removed 00:24.096 of audio
+[backend] 2026-12-15 07:35:55,828 INFO [faster_whisper] Detected language 'en' with probability 1.00
+[backend] 2026-12-15 07:39:57,969 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=257.70s, duration=279.1s, mode=accurate, refined=False
+[backend] 2026-12-15 07:40:00,117 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmprrrs6w0g.wav (word_timestamps=True)
+[backend] 2026-12-15 07:40:01,002 INFO [faster_whisper] Processing audio with duration 02:56.588
+[backend] 2026-12-15 07:40:02,204 INFO [faster_whisper] VAD filter removed 00:44.640 of audio
+[backend] 2026-12-15 07:40:13,893 INFO [faster_whisper] Detected language 'en' with probability 1.00
+[backend] 2026-12-15 07:42:21,335 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=141.31s, duration=140.6s, mode=accurate, refined=False
+[backend] 2026-12-15 07:44:37,888 INFO [omnivoice.model] Idle timeout reached. Unloading VoiceStudio model to free VRAM.
+[backend] 2026-12-15 07:46:08,818 INFO [omnivoice.asr] Idle timeout reached. Unloading capture ASR (SherpaDictationBackend) to free memory.
+[backend] 2026-12-15 07:55:09,273 INFO [omnivoice.asr] Releasing the warm transcription ASR (FasterWhisperBackend).
+[backend] 2026-12-15 08:06:58,884 INFO [omnivoice.asr] faster-whisper loading Systran/faster-whisper-large-v3 on cpu (int8)
+[backend] 2026-12-15 08:07:08,299 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmplwugodis.wav (word_timestamps=True)
+[backend] 2026-12-15 08:07:10,307 INFO [faster_whisper] Processing audio with duration 12:56.611
+[backend] 2026-12-15 08:07:12,993 INFO [faster_whisper] VAD filter removed 02:03.984 of audio
+[backend] 2026-12-15 08:07:22,383 INFO [faster_whisper] Detected language 'zh' with probability 0.95
+[backend] 2026-12-15 08:15:34,311 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=515.53s, duration=740.3s, mode=accurate, refined=False
+[backend] 2026-12-15 08:21:31,382 INFO [omnivoice.asr] sherpa-onnx dictation transcribing ~\AppData\Local\Temp\tmpto9jbgq6.wav (model=sherpa-whisper-tiny, kind=offline-whisper)
+[backend] D:\a\sherpa-onnx\sherpa-onnx\sherpa-onnx/csrc/offline-recognizer-whisper-impl.h:DecodeStream:99 Only waves less than 30 seconds are supported. We process only the first 30 seconds and discard the remaining data
+[backend] 2026-12-15 08:21:55,065 INFO [omnivoice.capture] Capture transcription done: engine=sherpa-onnx-asr, elapsed=24.51s, duration=776.6s, mode=fast, refined=False
+[backend] 2026-12-15 08:21:58,064 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmp5lm0mu2z.wav (word_timestamps=True)
+[backend] 2026-12-15 08:22:00,285 INFO [faster_whisper] Processing audio with duration 12:56.611
+[backend] 2026-12-15 08:22:03,383 INFO [faster_whisper] VAD filter removed 02:03.984 of audio
+[backend] 2026-12-15 08:22:17,455 INFO [faster_whisper] Detected language 'zh' with probability 0.95
+[backend] 2026-12-15 08:30:20,096 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=502.04s, duration=740.3s, mode=accurate, refined=False
+[backend] 2026-12-15 08:30:34,913 INFO [omnivoice.asr] faster-whisper transcribing ~\AppData\Local\Temp\tmpatxcmazk.wav (word_timestamps=True)
+[backend] 2026-12-15 08:30:36,888 INFO [faster_whisper] Processing audio with duration 12:56.611
+[backend] 2026-12-15 08:30:39,587 INFO [faster_whisper] VAD filter removed 02:03.984 of audio
+[backend] 2026-12-15 08:30:52,465 INFO [faster_whisper] Detected language 'zh' with probability 0.95
+[backend] 2026-12-15 08:36:41,327 INFO [omnivoice.asr] Idle timeout reached. Unloading capture ASR (SherpaDictationBackend) to free memory.
+[backend] 2026-12-15 08:38:48,553 INFO [omnivoice.capture] Capture transcription done: engine=faster-whisper, elapsed=493.66s, duration=740.3s, mode=accurate, refined=False
+[backend] 2026-12-15 08:45:41,898 INFO [omnivoice.asr] Releasing the warm transcription ASR (FasterWhisperBackend).

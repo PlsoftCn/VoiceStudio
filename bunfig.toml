@@ -1,0 +1,4 @@
+# Windows 上 bun 默认的 isolated linker 依赖符号链接，
+# 在无 symlink 权限的账户下会大量失败；这里固定为 hoisted（类似 npm 的扁平结构）。
+[install]
+linker = "hoisted"
