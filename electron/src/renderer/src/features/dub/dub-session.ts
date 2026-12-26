@@ -4,7 +4,7 @@ import {
   narrationSourceKey,
   type DubNarration,
 } from './dub-narration';
-import { dubErrorRevision } from './dub-issue-state';
+import { dubErrorRevisionReader } from './dub-issue-state';
 import {
   dubGenerationRequest,
   dubGenerationKey,
@@ -33,6 +33,7 @@ import { announceSpeechReview } from '@/lib/speech-review';
 import { Store } from '@tanstack/store';
 import { useStore } from '@tanstack/react-store';
 import { apiJson, ApiError } from '@/lib/api/client';
+import { ASR_DISABLED } from '@/lib/speech-to-text';
 import { queryClient } from '@/lib/query';
 import { cachedTtsLanguagesSupported } from '@/lib/language-options';
 import { tr } from '@/lib/i18n-text';
@@ -83,8 +84,9 @@ import {
 } from '@shared/utils/segmentParts';
 import { commitMoveResize } from '@shared/utils/timeline';
 import type { PasteTranslationRow } from '@shared/utils/pasteTranslations';
+import { setDubNewProjectOpen } from './dub-new-project';
 import { getDubTranslationError } from './transcript-issues';
-import { translationTargetCode, translationTargetLabel } from '@/lib/translation-targets';
+import { TRANSLATION_TARGETS, translationTargetCode } from '@/lib/translation-targets';
 import type {
   DubAgentTranslationRequest,
   DubAgentTranslationResult,
@@ -162,7 +164,7 @@ export interface DubSegment extends DubQcMark {
 }
 export type DubTiming = 'concise' | 'smart_fit' | 'stretch_video' | 'strict_slot';
 export interface AsrModelMissing {
-  error: 'asr_model_missing';
+  error: 'asr_model_missing' | typeof ASR_DISABLED;
   detail?: string;
   missing_repo_id?: string;
   recommended?: { repo_id: string; label?: string; size_gb?: number };
@@ -861,9 +863,10 @@ const patchSegment = (
   }
   if (segment.merge_parts && fields.some((field) => MERGE_PART_FIELDS.has(field))) {
     next.merge_parts = undefined;
-    if (fields.some((field) => ATTRIBUTION_FIELD_NAMES.has(field)))
-      next.merge_parts_original = undefined;
   }
+  // Also after a text edit, which leaves only the original parts.
+  if (fields.some((field) => ATTRIBUTION_FIELD_NAMES.has(field)))
+    next.merge_parts_original = undefined;
   if (fields.some((field) => TRANSLATION_PLAN_INVALIDATING_FIELDS.has(field))) {
     delete next.plan;
     delete next.rate_ratio;
@@ -1186,13 +1189,34 @@ export function skipFailedDubTranslations(target: string) {
 
 /** Dub the transcript as it is: drop translations, keep the original words, and speak them in the source language when it is a known voice language (#3747). */
 export function keepDubSourceText(sourceLanguage?: string) {
-  const sourceCode = dubSourceLanguage(sourceLanguage, dubSession.state.sourceLang)?.toLowerCase();
-  const sourceLabel = translationTargetLabel(sourceCode);
+  const spoken = dubSourceLanguage(sourceLanguage, dubSession.state.sourceLang)?.toLowerCase();
+  // Codes such as cmn-Hans are not all lower case, and speech recognition says zh.
+  const code = /^zh\b/.test(spoken ?? '')
+    ? /hant|tw|hk|mo/.test(spoken!)
+      ? 'cmn-hant'
+      : 'cmn-hans'
+    : spoken;
+  const source = TRANSLATION_TARGETS.find((item) => item.code.toLowerCase() === code);
+  // Leaving narration brings the captions back, so it has to come before they change.
+  if (
+    source &&
+    source.label !== dubSession.state.target &&
+    dubSession.state.narration?.enabled &&
+    !setDubNarrationEnabled(false)
+  )
+    return;
+  // The original words are in the source language, whatever a line was set to.
+  const spokenHere = <T extends { target_lang?: string }>(line: T): T =>
+    source ? { ...line, target_lang: undefined } : line;
   const next = dubSession.state.segments.map((segment) => {
     const text = segment.text_original ?? segment.text;
+    const parts = segment.merge_parts_original?.map(spokenHere);
     return {
-      ...segment,
+      ...spokenHere(segment),
       text,
+      // A merged line can be split again: its parts hold words and languages too.
+      merge_parts: parts,
+      merge_parts_original: parts,
       translations: undefined,
       translate_error: undefined,
       translate_errors: undefined,
@@ -1203,7 +1227,9 @@ export function keepDubSourceText(sourceLanguage?: string) {
   });
   if (!next.length) return;
   commitSegmentEdit(next);
-  if (sourceLabel && sourceCode) setDubTarget(sourceLabel, sourceCode);
+  // Extra target languages would translate the restored words again.
+  patch({ multiTargets: [] });
+  if (source) setDubTarget(source.label, source.code);
 }
 
 export function restoreDubSegments() {
@@ -1449,6 +1475,8 @@ class DubTaskEventError extends Error {
     readonly proof: TaskDiagnosticProof | null,
     readonly eventKey: string,
     readonly error_code: string,
+    /** The backend already reported this failure, or expected it. */
+    readonly diagnosticHandled: boolean,
   ) {
     super(message);
   }
@@ -1702,7 +1730,7 @@ function taskEvent(
   if (event.type === 'error' || event.type === 'cancelled') {
     patch({ taskId: null, recovery: null });
     if (event.type === 'cancelled') throw new DOMException('Cancelled', 'AbortError');
-    if (event.error === 'asr_model_missing')
+    if (event.error === 'asr_model_missing' || event.error === ASR_DISABLED)
       throw new DubAsrModelMissingError(event as unknown as AsrModelMissing);
     const failure = publicFailureFromEvent(event, 'Task failed');
     patch({ failure });
@@ -1713,6 +1741,7 @@ function taskEvent(
         task.proof,
         taskFailureKey(event),
         taskFailureCode(event),
+        event.diagnostic_handled === true,
       );
     // Request streams (transcription) say when the backend already reported it.
     throw Object.assign(new Error(message), {
@@ -2432,6 +2461,7 @@ export async function translateDub(
             start: segment.start,
             end: segment.end,
             slot_seconds: segment.end - segment.start,
+            profile_id: segment.profile_id || undefined,
           })),
         }),
       }).catch((error: unknown) => {
@@ -2558,28 +2588,24 @@ async function watchGeneration(
     if (event.type !== 'error') return;
     const id = typeof event.segment_id === 'string' ? event.segment_id : undefined;
     const code = typeof event.error_code === 'string' ? event.error_code : 'dub_generation_failed';
-    const missingClips =
-      code === 'dub_source_slice_missing' && Array.isArray(event.issues)
+    const affectedLines =
+      (code === 'dub_source_slice_missing' || code === 'dub_voice_missing') &&
+      Array.isArray(event.issues)
         ? (event.issues as Array<{ segment_id?: unknown }>).map((issue) => String(issue.segment_id))
         : undefined;
+    // One index for the list: a failure can name every line of the dub (#5033).
+    const revisionOf = dubErrorRevisionReader(errorSnapshot, errorLanguage);
     patch({
       lastGenerationError: {
-        ...(missingClips
-          ? {
-              lines: Object.fromEntries(
-                missingClips.map((line) => [
-                  line,
-                  dubErrorRevision(errorSnapshot, line, errorLanguage),
-                ]),
-              ),
-            }
+        ...(affectedLines
+          ? { lines: Object.fromEntries(affectedLines.map((line) => [line, revisionOf(line)])) }
           : {}),
         segment_id: id,
         code,
         // The same actionable text a failed task shows: known codes, then the event's own words.
         reason: publicFailureFromEvent(event, 'Generation failed').reason,
         language: errorLanguage,
-        revision: id ? dubErrorRevision(errorSnapshot, id, errorLanguage) : '',
+        revision: id ? revisionOf(id) : '',
       },
     });
   };
@@ -3260,8 +3286,10 @@ export function canTranscribeDub(
   );
 }
 
-export async function resumeDub() {
+/** Continues the interrupted dub. `forJob` skips it once another video was opened. */
+export async function resumeDub(forJob?: string | null) {
   const { recovery, taskId, jobId } = dubSession.state;
+  if (forJob !== undefined && forJob !== jobId) return;
   if (!recovery || !jobId || (recovery !== 'transcribing' && !taskId)) return;
   if (recovery === 'transcribing') {
     await run('transcribing', (signal, observeRequest) =>
@@ -3524,6 +3552,7 @@ export function openDubProject(project: DubProject): boolean {
     ...projectSession(project, initial),
     playbackDraftId: ++latestPlaybackDraftId,
   }));
+  setDubNewProjectOpen(false); // an unanswered question was about the previous dub
   clearDubInputFiles();
   persist();
   return true;

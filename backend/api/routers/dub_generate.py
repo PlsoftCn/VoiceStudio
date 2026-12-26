@@ -305,7 +305,7 @@ def _sync_job_segments(job: dict, req: DubRequest) -> None:
     if req.timing_strategy == "narration":
         captions = req.model_copy(update={"segments": req.caption_segments, "segment_ids": req.caption_segment_ids, "timing_strategy": "concise"})
         _sync_job_segments(job, captions)
-        originals = {str(row.get("id")): row for row in job.get("segments", [])}
+        originals = {str(row.get("id")): row for row in (job.get("segments") or [])}
         blocks = []
         for index, segment in enumerate(req.segments):
             row = segment.model_dump()
@@ -531,6 +531,46 @@ def _ref_within_limit(info) -> bool:
     return bool(info) and float(info.get("duration") or 0.0) <= MAX_REF_DURATION_S
 
 
+_VOICE_MISSING = (
+    "The saved voice was deleted. Choose another voice, then generate again."
+)
+
+
+class _SavedVoiceDeleted(Exception):
+    """The saved voice of a line went away after the dub started."""
+
+
+def _voice_missing_refusal() -> HTTPException:
+    return HTTPException(status_code=422, detail={
+        "code": "dub_voice_missing", "message": _VOICE_MISSING,
+    })
+
+
+def _voice_missing_frame(rows) -> str:
+    """The stream's refusal for ``(index, segment id)`` lines with a deleted voice."""
+    issues = [{"segment": index, "cue": index + 1, "segment_id": str(sid),
+               "code": "dub_voice_missing"} for index, sid in rows]
+    detail = {
+        "type": "error", "error_code": "dub_voice_missing",
+        "segment": issues[0]["segment"], "segment_id": issues[0]["segment_id"],
+        "issues": issues, "error": _VOICE_MISSING,
+    }
+    return f"data: {json.dumps(detail)}\n\n"
+
+
+def _deleted_voices(profile_ids) -> set[str]:
+    """The saved voices among ``profile_ids`` that are no longer in the library.
+
+    ``auto:`` and ``auto-seg:`` name a speaker of the video, not a saved voice.
+    """
+    wanted = {pid for pid in profile_ids if pid and not pid.startswith(("auto:", "auto-seg:"))}
+    if not wanted:
+        return set()
+    with db_conn() as conn:
+        return {pid for pid in wanted if conn.execute(
+            "SELECT id FROM voice_profiles WHERE id=?", (pid,)).fetchone() is None}
+
+
 _SOURCE_SLICE_MISSING = (
     "This cue has no usable source slice. Prepare the source again, edit the "
     "cue to include a clean 3–15 second reference, or choose another Voice Match mode."
@@ -563,7 +603,8 @@ def _own_source_slice(job: dict, segment_id: str | None) -> dict | None:
     # fallback. Prepared clip files are WAV, so this is a header-only check.
     try:
         meta = audio_info(path)
-        recorded_start, recorded_end = info.get("source_start"), info.get("source_end")
+        recorded_start = info.get("source_start")
+        recorded_end = info.get("clip_end", info.get("source_end"))
         if (_source_slice_frames_within_limits(meta.num_frames, meta.sample_rate)
                 and isinstance(recorded_start, (int, float))
                 and isinstance(recorded_end, (int, float))
@@ -574,6 +615,16 @@ def _own_source_slice(job: dict, segment_id: str | None) -> dict | None:
         # An unreadable cached slice is a cache miss, not a render failure.
         return None
     return None
+
+
+def _saved_cue(rows: list, sid) -> dict | None:
+    """The saved cue ``sid`` came from. The editor names the halves of a split
+    cue ``<id>_a`` and ``<id>_b`` and saves them only after a render."""
+    by_id = {str(row.get("id")): row for row in rows if isinstance(row, dict)}
+    sid = str(sid)
+    while sid not in by_id and sid[-2:] in ("_a", "_b"):
+        sid = sid[:-2]
+    return by_id.get(sid)
 
 
 def _source_slice_for_window(job, sid, start, end, stage_dir):
@@ -595,7 +646,7 @@ def _source_slice_for_window(job, sid, start, end, stage_dir):
     # timeline resize can leave their saved paths intact. Recut only from
     # source media that the existing job has already admitted.
     rows = job.get("segments") or []
-    row = next((row for row in rows if str(row.get("id")) == str(sid)), None)
+    row = _saved_cue(rows, sid)
     if row is None:
         return None
     source_path = job.get("vocals_path") or job.get("audio_path")
@@ -1206,18 +1257,6 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
             except Exception as err:  # noqa: BLE001
                 logger.debug("device cache release skipped: %s", err)
 
-        mix_temp_paths: list[str] = []
-
-        def _segment_storage_path(seg_key: str) -> str:
-            path = dub_seg_path(job_id, seg_key)
-            parent = os.path.dirname(path)
-            os.makedirs(parent, exist_ok=True)
-            return path
-
-        def _remember_mix_scratch(seg_key: str, path: str) -> None:
-            if str(seg_key).startswith("mix_"):
-                mix_temp_paths.append(path)
-
         def _store_mix_wav(
             start: float,
             end: float,
@@ -1228,13 +1267,13 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
             if wav.shape[-1] == 0:
                 return (start, end, wav.new_empty((1, 0)), sr)
 
-            path = _segment_storage_path(seg_key)
+            # Staging is discarded however the render ends, so a dub that stops
+            # early leaves no scratch audio in the project.
+            path = os.path.join(stage_dir, os.path.basename(dub_seg_path(job_id, seg_key)))
             disk_audio = wav.detach().cpu()
             atomic_save_wav(path, disk_audio, sr)
             _release_audio_tensors(wav)
-            entry = (start, end, path, sr)
-            _remember_mix_scratch(seg_key, entry[2])
-            return entry
+            return (start, end, path, sr)
 
         def _entry_num_samples(entry) -> int:
             source = entry[2]
@@ -1480,6 +1519,25 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
         _validate_render_languages(backend, req, seg_ids, regen_only, spoken_texts,
                                    min_spoken_s=0.0 if flexible_timing else None)
 
+        # A line about to be spoken with a deleted voice would get the engine's
+        # default one. Lines that keep their saved audio do not need the voice.
+        voice_gone: dict[int, str] = {}
+        if voice_match != "source_slice":
+            unspoken = [
+                (index, seg_ids[index] if index < len(seg_ids) else f"seg_{index}", segment)
+                for index, (segment, spoken) in enumerate(zip(req.segments, spoken_texts))
+                if spoken.strip()
+                and (flexible_timing or segment.end - segment.start > MIN_SPOKEN_SEGMENT_S)
+            ]
+            unspoken = [row for row in unspoken if regen_only is None or row[1] in regen_only]
+            deleted = await asyncio.to_thread(
+                _deleted_voices, {segment.profile_id for _, _, segment in unspoken})
+            voice_gone = {index: sid for index, sid, segment in unspoken
+                          if segment.profile_id in deleted}
+        if voice_gone and not planning:
+            yield _voice_missing_frame(voice_gone.items())
+            return
+
         # Manifest: stable segment id per current index. Per-segment WAVs are
         # named by stable id (dub_seg_path) so regen reuses the right audio after
         # reorder; index-keyed readers (preview/export) resolve via this manifest.
@@ -1527,6 +1585,7 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
 
         _model_fp_memo: list = []
         _model_load_proof: list = []
+        _proof_before_render = getattr(backend, "last_model_proof", None)
 
         def _model_folder_fingerprint():
             """Checkpoint/file proof for engines with immutable load metadata.
@@ -1537,34 +1596,52 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
             model can first load while this render is synthesizing a segment.
             """
             try:
-                from core.model_fingerprint import tree_fingerprint
+                from core.model_fingerprint import fingerprint_digest, tree_fingerprint
 
-                if engine_id not in ("omnivoice", "cosyvoice") or getattr(backend, "runs_out_of_process", False):
+                is_omnivoice = engine_id in ("omnivoice", "omnivoice-subprocess")
+                isolated = getattr(backend, "runs_out_of_process", False)
+                if isolated:
+                    # Engines in their own process (OmniVoice on Apple GPUs,
+                    # VoxCPM2, Qwen3-TTS, CosyVoice, IndexTTS) report the files they loaded with
+                    # every reply; one that reports nothing renders normally.
+                    report = getattr(backend, "loaded_model_proof", None)
+                    if not callable(report):
+                        return True, None, None
+                    resident = report(_proof_before_render)
+                    loaded_checkpoint = (resident or {}).get("folder")
+                elif is_omnivoice or engine_id == "cosyvoice":
+                    resident = getattr(backend, "_model", None)
+                    loaded_checkpoint = (getattr(resident, "_voicestudio_proof_folder", None)
+                                         or getattr(resident, "_voicestudio_checkpoint", None))
+                else:
                     return True, None, None
-                resident = getattr(backend, "_model", None)
-                loaded_checkpoint = (getattr(resident, "_voicestudio_proof_folder", None)
-                                     or getattr(resident, "_voicestudio_checkpoint", None))
                 if resident is not None and not loaded_checkpoint:
                     return True, None, None
                 if not _model_fp_memo:
                     if loaded_checkpoint:
                         checkpoint = loaded_checkpoint
-                    elif engine_id == "omnivoice":
+                    elif is_omnivoice:
                         from services.model_manager import resolve_omnivoice_checkpoint
+                        from services.omnivoice_checkpoint import checkpoint_proof_folder, omnivoice_pin_kwargs
 
+                        # Nothing is loaded yet, as after a restart: the pinned
+                        # download names the exact files the next load will use.
                         checkpoint = resolve_omnivoice_checkpoint()
+                        checkpoint = checkpoint_proof_folder(
+                            checkpoint, omnivoice_pin_kwargs(checkpoint)) or checkpoint
                     else:
-                        resolve_folder = getattr(backend, "_resolved_model_dir", None)
+                        resolve_folder = getattr(
+                            backend, "model_folder" if isolated else "_resolved_model_dir", None)
                         checkpoint = resolve_folder() if callable(resolve_folder) else None
                         if not checkpoint:
-                            raise ValueError("CosyVoice weights directory unavailable")
+                            raise ValueError("model weights directory unavailable")
                     folder = checkpoint if os.path.isabs(checkpoint) or os.path.isdir(checkpoint) else None
                     if not folder:
                         # A mutable Hub repo name does not identify its loaded
                         # snapshot or tokenizer files across backend restarts.
                         return True, None, None
                     checkpoint = os.path.realpath(folder)
-                    if engine_id == "omnivoice" and not os.path.isdir(os.path.join(checkpoint, "audio_tokenizer")):
+                    if is_omnivoice and not os.path.isdir(os.path.join(checkpoint, "audio_tokenizer")):
                         return True, None, None
                     fp = tree_fingerprint(checkpoint)
                     files = fp[1] if len(fp) > 1 else None
@@ -1573,21 +1650,28 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                     _model_fp_memo.append(result)
                 if resident is not None:
                     checkpoint, fp = _model_load_proof[0]
-                    if os.path.realpath(loaded_checkpoint) != checkpoint or (
-                        getattr(resident, "_voicestudio_weights_fingerprint", None) != fp
-                    ):
+                    proven = (
+                        resident.get("digest") == fingerprint_digest(fp) if isolated
+                        else getattr(resident, "_voicestudio_weights_fingerprint", None) == fp
+                    )
+                    if os.path.realpath(loaded_checkpoint) != checkpoint or not proven:
                         return True, None, None
                 return _model_fp_memo[0]
             except Exception as err:  # noqa: BLE001
                 logger.debug("model folder fingerprint skipped: %s", type(err).__name__)
                 return True, None, None
 
+        def _spoken_reference(prepared: dict) -> str | None:
+            """The clip that decides the voice, including an engine's own default."""
+            default = getattr(backend, "default_reference", None)
+            return prepared.get("ref_audio") or (default() if callable(default) else None)
+
         def _resume_key_for(prepared: dict) -> str | None:
             """Digest of everything that decides this segment's audio, or None."""
             has_folder, folder_fp, checkpoint = _model_folder_fingerprint()
             if has_folder and folder_fp is None:
                 return None
-            ref_audio = prepared.get("ref_audio")
+            ref_audio = _spoken_reference(prepared)
             ref_hash = dub_resume.hash_reference_file(ref_audio, _ref_hash_memo)
             if ref_audio and ref_hash is None:
                 return None
@@ -1677,7 +1761,7 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
 
         def _reference_revision(prepared: dict) -> tuple | None:
             """Capture the file revisions used for synthesis or review."""
-            paths = [prepared["ref_audio"], prepared.get("review_reference"),
+            paths = [_spoken_reference(prepared), prepared.get("review_reference"),
                      *prepared.get("review_peers", ())]
             revisions = []
             try:
@@ -1815,6 +1899,10 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                     pass
                 _release_audio_tensors()
                 sync_scores.append(1.0)
+                continue
+
+            if i in voice_gone:
+                yield f"data: {json.dumps({'type': 'plan_segment', 'segment_id': str(seg_id), 'action': 'missing', 'issue': 'dub_voice_missing', 'segment': i})}\n\n"
                 continue
 
             if i in missing:
@@ -2063,6 +2151,8 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                                 (profile_id,),
                             ).fetchone()
                     row = _profile_row_cache[profile_id]
+                    if row is None and not planning:
+                        raise _SavedVoiceDeleted
                     if row:
                         if row["is_locked"] and row["locked_audio_path"]:
                             ref_audio = contained_join(VOICES_DIR, row["locked_audio_path"])
@@ -2084,6 +2174,10 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                             except (KeyError, IndexError):
                                 _vd = None
                             instruct_str = heal_design_instruct(row["instruct"], _vd)
+                    # The row may have been read earlier in this dub: its settings
+                    # stay fixed, but a voice deleted since must not speak again.
+                    if not planning and _deleted_voices({profile_id}):
+                        raise _SavedVoiceDeleted
 
                 if used_seed is not None and not prepare_only:
                     torch.manual_seed(used_seed)
@@ -2687,6 +2781,14 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                     _natural_dur_records[str(seg_id)] = {
                         "chars": len(readable_texts[i].strip()),
                         "dur": round(generated_dur, 4),
+                        "voice": seg.profile_id or None,
+                        "engine": engine_id,
+                        "model": getattr(backend, "built_identity", lambda: None)(),
+                        # Not the normal pace of the saved voice: a length or
+                        # speed was asked for, or the source speaker was cloned.
+                        **({"forced": True} if _dur_for_tts is not None
+                           or (seg_speed or 1.0) != 1.0
+                           or req.voice_match == "source_slice" else {}),
                     }
 
                 # Build the fingerprint now (cheap) but defer the disk write
@@ -2859,6 +2961,9 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                 except Exception:  # noqa: BLE001
                     pass
                 _release_audio_tensors()
+            except _SavedVoiceDeleted:
+                yield _voice_missing_frame([(i, seg_id)])
+                return
             except Exception as e:
                 if (isinstance(e, TimeoutError) and hasattr(e, "retry_after")
                         and task_manager.is_cancelled(task_id)):
@@ -2880,7 +2985,8 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                     reported = diagnostic_reports.capture_failure("dub", error=e)
                 error_detail = stream_generation_failure(e)["detail"]
                 logger.exception("Dub generation failed for segment %s", seg_id)
-                error_frame = {'type': 'error', 'segment': i, 'segment_id': seg_id, 'error': error_detail}
+                error_frame = {'type': 'error', 'segment': i, 'segment_id': seg_id, 'error': error_detail,
+                               **diagnostic_reports.handled_fields(e)}
                 if licence is not None:
                     # Keep the expected refusal distinguishable after its
                     # exception has become a persisted task-stream frame.
@@ -3267,11 +3373,6 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                 os.unlink(mix_file)
             except OSError:
                 pass
-            for path in mix_temp_paths:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
         # ── Publication ───────────────────────────────────────────────
         # The finished track and its segment speech replace the previous ones
         # only if nothing has cancelled or superseded this render; otherwise
@@ -3464,6 +3565,12 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
         engine=backend,
     )
 
+    if (
+        req.voice_match != "source_slice" and spoken_text.strip()
+        and await asyncio.to_thread(_deleted_voices, {req.profile_id})
+    ):
+        raise _voice_missing_refusal()
+
     own_ref = None
 
     def _gen():
@@ -3493,6 +3600,12 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
                 ref_audio = info.get("ref_audio")
                 ref_text = info.get("ref_text")
             pid = None
+        elif pid and pid.startswith("auto-seg:"):
+            info = (job.get("segment_clones") or {}).get(pid[len("auto-seg:"):])
+            if _ref_within_limit(info):
+                ref_audio = info.get("ref_audio")
+                ref_text = info.get("ref_text")
+            pid = None
 
         instruct_str = req.instruct
         if pid:
@@ -3500,7 +3613,9 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
                 row = conn.execute(
                     "SELECT * FROM voice_profiles WHERE id=?", (pid,)
                 ).fetchone()
-            if row:
+            if row is None:  # deleted while this waited for its turn
+                raise _voice_missing_refusal()
+            else:
                 if row["is_locked"] and row["locked_audio_path"]:
                     ref_audio = contained_join(VOICES_DIR, row["locked_audio_path"])
                     ref_text = stored_reference_transcript(row)

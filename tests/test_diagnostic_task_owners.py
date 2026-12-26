@@ -53,8 +53,12 @@ def test_actual_dub_terminal_error_keeps_one_causal_report(reporter, dub_job_env
     assert rows[0]['props']['error_type'] == ('MemoryError' if kind == 'memory' else 'TimeoutError')
     assert rows[0]['props']['error_code'] == ('HOST_MEMORY_EXHAUSTED' if kind == 'memory' else 'GPU_JOB_TIMEOUT')
     assert rows[0]['props']['occurrences'] == 1
-    assert any('"type": "error"' in event for event in published)
-    assert all('diagnostic' not in event and 'private' not in event for event in published)
+    failed = [event for event in published if '"type": "error"' in event]
+    # One bare flag stops the interface from reporting the same failure again.
+    # Nothing else about the report may reach the stored event.
+    flag = '"diagnostic_handled": true'
+    assert failed and all(flag in event for event in failed)
+    assert all('diagnostic' not in event.replace(flag, '') and 'private' not in event for event in published)
 
 @pytest.mark.parametrize('choice',['unchanged','replacement','later_opt_in'])
 @pytest.mark.parametrize('mode',['raise','terminal_frame'])
@@ -653,7 +657,7 @@ def test_actual_dub_native_exception_after_cancel_stays_local(reporter, dub, can
     assert len(reporter._files()) == int(not cancelled)
 
 
-@pytest.mark.parametrize("code", ["dub_source_changed", "dub_timing_overflow", "UNKNOWN", "NETWORK_ERROR", ["dub_source_changed"], {"code": "dub_source_changed"}])
+@pytest.mark.parametrize("code", ["dub_source_changed", "dub_timing_overflow", "dub_voice_missing", "UNKNOWN", "NETWORK_ERROR", ["dub_source_changed"], {"code": "dub_source_changed"}])
 @pytest.mark.parametrize("choice", ["current", "off", "regrant"])
 def test_expected_dub_refusal_frames_stay_local_without_changing_task_failure(reporter, monkeypatch, code, choice):
     tasks = importlib.import_module("core.tasks")
@@ -683,5 +687,5 @@ def test_expected_dub_refusal_frames_stay_local_without_changing_task_failure(re
             await asyncio.gather(worker, return_exceptions=True)
     asyncio.run(run())
     reporter._tick()
-    expected = choice == "current" and code not in ("dub_source_changed", "dub_timing_overflow")
+    expected = choice == "current" and code not in ("dub_source_changed", "dub_timing_overflow", "dub_voice_missing")
     assert len(reporter._files()) == int(expected)

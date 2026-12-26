@@ -66,6 +66,19 @@ _CHANGE_CASES = [
     ("English", "a $3 Trillion economy", "a three Trillion dollars economy"),
     ("English", "about $250 thousand", "about two hundred and fifty thousand dollars"),
     ("English", "up to $2.50 million", "up to two point five million dollars"),
+    # Before a scale word the decimals are not cents, so any count is read.
+    ("English", "a $1.5 million deal", "a one point five million dollars deal"),
+    ("English", "worth £2.3 billion.", "worth two point three billion pounds."),
+    ("English", "€1.234 million", "one point two three four million euros"),
+    ("English", "$0.5 million", "zero point five million dollars"),
+    ("English", "$1.05 million", "one point zero five million dollars"),
+    ("English", "$1.0 million", "one million dollars"),
+    ("English", "$1.5 billion dollars", "one point five billion dollars"),
+    ("English", "$1.5 million-$2.5 million",
+     "one point five million dollars-two point five million dollars"),
+    ("English", "$1.5-2 million", "$1.5-2 million"),
+    ("English", "a $1.5 millionaire", "a $1.5 millionaire"),
+    ("English", "a $1.5 million-dollar deal", "a $1.5 million-dollar deal"),
     ("English", "a $5 millionaire", "a five dollars millionaire"),
     ("English", "worth $5 million dollars", "worth five million dollars"),
     ("English", "worth $5\nmillion today", "worth five million dollars today"),
@@ -77,6 +90,23 @@ _CHANGE_CASES = [
     ("English", "worth $5 million\ndollars today", "worth five million dollars today"),
     ("English", "a $5-dollar bill", "a $5-dollar bill"),
     ("English", "$5-10 million", "$5-10 million"),
+    # Pounds and euros are read like dollars, not as "£three point five zero".
+    ("English", "It costs £20.", "It costs twenty pounds."),
+    ("English", "a £3.50 coffee", "a three pounds, fifty pence coffee"),
+    ("English", "only £1.01 more", "only one pound, one penny more"),
+    ("English", "just £0.01 more", "just one penny more"),
+    ("English", "It costs €5", "It costs five euros"),
+    ("English", "only €1.00.", "only one euro."),
+    ("English", "€1.50 off", "one euro, fifty cents off"),
+    ("English", "a £5 million deal", "a five million pounds deal"),
+    ("English", "worth €2.50 billion euros", "worth two point five billion euros"),
+    ("English", "worth $5 million pounds", "worth five million dollars pounds"),
+    ("English", "£5-£10", "five pounds-ten pounds"),
+    ("English", "$5 million-€10 million", "five million dollars-ten million euros"),
+    ("English", "£5-$10", "five pounds-ten dollars"),
+    ("English", "€5 million-$10 million", "five million euros-ten million dollars"),
+    # A measurement after the price is not part of it.
+    ("English", "It costs $5 250ml", "It costs five dollars 250ml"),
     ("English", "rated 3.5 stars", "rated three point five stars"),
     # The written trailing zeros are spoken, not dropped by the float.
     ("English", "version 3.0 ships", "version three point zero ships"),
@@ -154,6 +184,13 @@ _CHANGE_CASES = [
     ("Portuguese", "ganhou R$ 2.000.000,00", "ganhou dois milhões de reais"),
     ("Portuguese", "ganhou R$ 5 milhões", "ganhou cinco milhões de reais"),
     ("Portuguese", "ganhou R$ 1 milhão", "ganhou um milhão de reais"),
+    ("Portuguese", "ganhou R$ 1,5 milhão", "ganhou um vírgula cinco milhão de reais"),
+    ("Portuguese", "R$ 2,3 bilhões de reais", "dois vírgula três bilhões de reais"),
+    ("Portuguese", "R$ 1,5 mil", "um vírgula cinco mil reais"),
+    ("Portuguese", "custa R$ 1,5", "custa R$ 1,5"),
+    # Exact even where a float would round the last digit.
+    ("Portuguese", "R$ 300.000.000,000003 mil",
+     "trezentos milhões vírgula zero zero zero zero zero três mil reais"),
     ("Portuguese", "ganhou R$ 3 bilhões", "ganhou três bilhões de reais"),
     ("Portuguese", "ganhou R$ 1.500 milhões", "ganhou mil e quinhentos milhões de reais"),
     ("Portuguese", "custa R$ 2 mil", "custa dois mil reais"),
@@ -168,7 +205,7 @@ _CHANGE_CASES = [
     ("Portuguese", "ganhou R$ 5 milhões de\nreais", "ganhou cinco milhões de reais"),
     ("Portuguese", "ganhou R$ 5 milhões de\r\nreais", "ganhou cinco milhões de reais"),
     ("English", "worth $5\r\nmillion\r\ndollars today", "worth five million dollars today"),
-    ("English", "Ticket: $5\r\nMillion Dollar Baby", "Ticket: five dollars \nMillion Dollar Baby"),
+    ("English", "Ticket: $5\r\nMillion Dollar Baby", "Ticket: five dollars\nMillion Dollar Baby"),
     ("Portuguese", "R$ 5-10 milhões", "R$ 5-10 milhões"),
     ("pt-BR", "reunião às 14h30", "reunião às catorze e trinta"),
     ("pt-PT", "O orçamento ficou em R$ 1.250,00", "O orçamento ficou em mil duzentos e cinquenta reais"),
@@ -182,6 +219,7 @@ _CHANGE_CASES = [
     # Narrow and no-break spaces (what French keyboards and word processors
     # insert) collapse to a plain space, and the group stays whole.
     ("French", "soit 1\u202f234\u00a0567 euros", "soit 1 234 567 euros"),
+    ("English", "It costs £12\u00a0000", "It costs £12 000"),
     # English keeps reading separate numbers: "2 100" is not a group there.
     ("English", "room 2 100 meters away", "room two one hundred meters away"),
     ("Russian", "у меня 42 кота", "у меня сорок два кота"),
@@ -343,6 +381,26 @@ _UNCHANGED_CASES = [
     ("English", "worth 1 000 000 dollars"),
     ("English", "It costs $1,000."),            # a dollar amount with a separator
     ("English", "It costs $5.5."),              # one decimal digit: not cents
+    # A number is not split from the currency sign in front of it.
+    ("English", "It costs £1,000."),
+    ("English", "It costs £5.5."),
+    # Space-grouped amounts stay whole, like "10 000" does.
+    ("English", "It costs $1 000."),
+    ("English", "It costs £1 000."),
+    ("English", "It costs €12 345 000 now"),
+    ("English", "It costs €1 000.50."),
+    # Behind a currency sign that holds for any last group, not only "000".
+    ("English", "It costs $1 250."),
+    ("English", "It costs £1 234 567 now"),
+    ("English", "It costs €12 345.50 now"),
+    ("English", "a ₹250 fare"),
+    ("English", "a ₹1 250 fare"),
+    ("English", "a ₩12 000 345 fare"),
+    ("English", "a ₹1 250.50 fare"),
+    ("English", "a £5-note"),
+    ("Dutch", "Het kost €5."),
+    ("German", "nur €20 heute"),
+    ("Turkish", "sadece ₺50"),
     ("English", "pages 3-5 tonight"),           # range
     ("English", "agent 007 reporting"),         # leading-zero code
     ("English", "see 3.5.1 in the docs"),       # version string
@@ -647,7 +705,125 @@ def test_long_runs_and_many_controls_stay_fast(raw):
     assert time.perf_counter() - start < 10
 
 
+def test_long_run_of_three_digit_numbers_stays_fast():
+    """A run of 3-digit groups without "000" was rescanned from each group, so
+    this text took over 20 s. The 10 s bound only trips on quadratic blowup."""
+    import time
+    raw = "123 " * 25000
+    start = time.perf_counter()
+    assert normalize_text(raw, "English").split(" one ")[0] == "one hundred and twenty-three"
+    assert time.perf_counter() - start < 10
+
+
+def test_space_group_ends_at_the_last_000_of_a_longer_run():
+    assert normalize_text("123 456 000 123 456", "English") == (
+        "123 456 000 one hundred and twenty-three four hundred and fifty-six")
+
+
 # ── Toggle: default ON + env override ────────────────────────────────────────
+
+@pytest.mark.parametrize("language,raw,expected", [
+    ("French", "le 1 mai 2024", "le premier mai deux mille vingt-quatre"),
+    ("French", "Le 1er août.", "Le premier août."),
+    ("French", "du 1 au 3 mai", "du premier au trois mai"),
+    ("French", "les 1er et 2 mai", "les premier et deux mai"),
+    ("Italian", "il 1 maggio", "il primo maggio"),
+    ("Italian", "il 1° Maggio", "il primo Maggio"),
+    ("Italian", "1º gennaio", "primo gennaio"),
+    ("Italian", "dal 1 al 31 maggio", "dal primo al trentuno maggio"),
+    ("Portuguese", "em 1 de maio", "em primeiro de maio"),
+    ("Portuguese (Brazil)", "1º de janeiro", "primeiro de janeiro"),
+    ("Portuguese", "de 1 a 5 de maio", "de primeiro a cinco de maio"),
+    # The other days, and a 1 that is not a day, stay cardinal.
+    ("Portuguese", "2 de maio", "dois de maio"),
+    ("Portuguese", "1 de cada", "um de cada"),
+    ("French", "le 11 mai", "le onze mai"),
+    ("French", "le 21 mai", "le vingt et un mai"),
+    ("French", "1 maison", "un maison"),
+    ("French", "Chapitre 1\nMars approche", "Chapitre un\nMars approche"),
+    ("Italian", "il 2 maggio", "il due maggio"),
+    ("Italian", "l'1 maggio", "l'uno maggio"),
+    ("Spanish", "el 1 de mayo", "el uno de mayo"),
+    # Not a standalone number.
+    ("French", "3.1 mai", "trois virgule un mai"),
+    ("French", "1/1 mai", "1/1 mai"),
+    ("French", "[voice:1 mai]", "[voice:1 mai]"),
+])
+def test_first_of_the_month_is_an_ordinal(language, raw, expected):
+    once = normalize_text(raw, language)
+    assert once == expected
+    assert normalize_text(once, language) == once
+
+
+@pytest.mark.parametrize("language,raw,expected", [
+    # A period before the mark used to be left behind ("uno.º lugar").
+    ("Spanish", "quedó en 1.º lugar", "quedó en primer lugar"),
+    ("Spanish", "1.º, 2.º y 3.º.", "primero, segundo y tercero."),
+    ("Spanish", "la 2.ª vez", "la segunda vez"),
+    ("Spanish", "la 21ª edición", "la vigésima primera edición"),
+    ("Spanish", "el 1.er piso y el 3er año", "el primer piso y el tercer año"),
+    ("Spanish", "en 1.º Lugar y 1º LUGAR", "en primer Lugar y primer LUGAR"),
+    ("Spanish", "el 1.º libro y el 23.º día", "el primer libro y el vigésimo tercer día"),
+    ("Spanish", "el 2.º libro", "el segundo libro"),
+    ("Spanish", "el 1.º de mayo", "el primero de mayo"),
+    ("Spanish", "quedó 1.º ayer", "quedó primero ayer"),
+    ("Spanish", "el 1.º que llega", "el primero que llega"),
+    ("Spanish", "11.º, 12.ª y 42.º", "undécimo, duodécima y cuadragésimo segundo"),
+    ("Portuguese", "em 1º lugar", "em primeiro lugar"),
+    ("Portuguese", "o 4.º andar", "o quarto andar"),
+    ("Portuguese", "a 22ª vez", "a vigésima segunda vez"),
+    ("Portuguese", "1.º de maio", "primeiro de maio"),
+    ("Portuguese", "de 2ª a 6ª", "de segunda a sexta"),
+    ("Italian", "in 1ª classe", "in prima classe"),
+    ("Italian", "la 23.ª volta", "la ventitreesima volta"),
+    ("Italian", "al 1° posto", "al primo posto"),
+    # "3ª" is a weekday or an ordinal in Portuguese.
+    ("Portuguese", "a 3ª vez", "a terceira vez"),
+    ("Portuguese", "na 3ª-feira", "na terça-feira"),
+    ("Portuguese", "na 3ª feira", "na terça feira"),
+    ("Portuguese", "na 3ª-FEIRA e na 5ª-Feira", "na terça-FEIRA e na quinta-Feira"),
+    ("Portuguese", "em 1º Lugar", "em primeiro Lugar"),
+    ("Italian", "al 1° Posto", "al primo Posto"),
+    ("Portuguese", "toda 3ª.", "toda 3ª."),
+    ("Portuguese", "na 3ª que vem", "na 3ª que vem"),
+    ("Portuguese", "na 3ª passada", "na 3ª passada"),
+    # "º" and "°" without a period may be degrees.
+    ("Spanish", "a 30º a la sombra", "a 30º a la sombra"),
+    ("Portuguese", "faz 20º C", "faz 20º C"),
+    ("Italian", "gira di 90º", "gira di 90º"),
+    # Forms with no vetted word keep the whole token, not "cien.º".
+    ("Spanish", "el 100.º", "el 100.º"),
+    ("Spanish", "el 2.er", "el 2.er"),
+    ("Spanish", "05.º", "05.º"),
+    ("Spanish", "-1.º", "-1.º"),
+    ("Spanish", "1.º,2.º", "1.º,2.º"),
+    ("Spanish", "del 1.º-2.º", "del 1.º-2.º"),
+    ("Spanish", "del 1.º–2.º", "del 1.º–2.º"),
+    ("Spanish", "del 1.º– 2.º", "del 1.º– 2.º"),
+    ("Spanish", "del 1.º -2.º", "del 1.º -2.º"),
+    ("Spanish", "1.º–2° lugar", "1.º–2° lugar"),
+    ("Portuguese", "da 1ª- 2ª", "da 1ª- 2ª"),
+    ("Italian", "2.º–1º maggio", "2.º–1º maggio"),
+    ("Italian", "2.º–1 maggio", "2.º–1 maggio"),
+    ("Portuguese", "2.º-1 de maio", "2.º-1 de maio"),
+    # A wrapped line continues the sentence; a capital starts a new one.
+    ("Spanish", "el 1.º\npiso", "el primer\npiso"),
+    ("Spanish", "quedó 1.º\nPiso dos", "quedó primero\nPiso dos"),
+    ("Spanish", "del 1.º – 2.º", "del primero – segundo"),
+    ("Spanish", "quedó 1.º - 2.ª vez", "quedó primero - segunda vez"),
+    ("Spanish", "[voice:1.º] 1.º", "[voice:1.º] primero"),
+])
+def test_marked_ordinals(language, raw, expected):
+    once = normalize_text(raw, language)
+    assert once == expected
+    assert normalize_text(once, language) == once
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"])
+def test_every_line_break_separates_a_heading_from_the_next_line(line_break):
+    raw = f"Chapitre 1{line_break}Mars approche"
+    assert normalize_text(raw, "French") == "Chapitre un\nMars approche"
+
 
 def test_enabled_by_default(monkeypatch):
     monkeypatch.delenv(text_normalization.ENV_VAR, raising=False)

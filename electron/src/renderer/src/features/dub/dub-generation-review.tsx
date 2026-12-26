@@ -1,6 +1,7 @@
 import { dubCueIssues } from './dub-issue-state';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useLanguageName } from '@/lib/use-language-name';
 import { LoaderCircleIcon, RefreshCwIcon, SparklesIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
@@ -63,6 +64,7 @@ function OpenDubGenerationReview({
   onFix?: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const languageName = useLanguageName();
   const encoded = JSON.stringify(
     targets.map((target) => {
       const needsTranslation =
@@ -164,6 +166,12 @@ function OpenDubGenerationReview({
   // Lines without a source clip don't block: the others are still generated.
   const noClip = serverIssues.filter((issue) => issue.code === 'dub_source_slice_missing');
   const blocking = serverIssues.find((issue) => issue.code !== 'dub_source_slice_missing');
+  const voiceGone = serverIssues.filter((issue) => issue.code === 'dub_voice_missing');
+  const otherBlocker =
+    localIssues.length > 0 ||
+    serverIssues.some(
+      (issue) => issue.code !== 'dub_voice_missing' && issue.code !== 'dub_source_slice_missing',
+    );
   const blocked = localIssues.length > 0 || Boolean(blocking);
   // Locate opens what blocks generation; a missing clip is only the warning.
   const issueId = localIssues[0]?.segment.id || (blocking ?? noClip[0])?.segment_id;
@@ -210,7 +218,15 @@ function OpenDubGenerationReview({
       </div>
       {blocked && (
         <div role="alert" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
-          <p>{t('dub.issues_hint')}</p>
+          {otherBlocker && <p>{t('dub.issues_hint')}</p>}
+          {voiceGone.length > 0 && <p>{t('dub.voice_deleted')}</p>}
+          {voiceGone.length > 0 && (
+            <p className="max-h-24 overflow-y-auto text-xs text-muted-foreground">
+              {[...new Set(voiceGone.map((issue) => issue.cue))]
+                .map((number) => t('dub.issue_segment', { number }))
+                .join(', ')}
+            </p>
+          )}
           {onFix && issueId && (
             <Button size="sm" variant="outline" onClick={() => onFix(issueId)}>
               {t('dub.issue_locate')}
@@ -261,7 +277,7 @@ function OpenDubGenerationReview({
         <div className="max-h-[45vh] space-y-3 overflow-auto">
           {current.plans.map((row) => (
             <section key={row.language} className="rounded-lg border border-border/50 p-3">
-              <p className="mb-2 text-sm font-medium">{row.language}</p>
+              <p className="mb-2 text-sm font-medium">{languageName(row.language)}</p>
               {row.needsTranslation ? (
                 <p className="text-xs text-muted-foreground">{t('dub.plan_translation_first')}</p>
               ) : (

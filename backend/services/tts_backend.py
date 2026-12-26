@@ -19,6 +19,7 @@ dub generator consumes whole segments today.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import functools
 import inspect
 import logging
@@ -1250,6 +1251,8 @@ def _reference_asr_identity() -> str:
     try:
         from services import asr_backend as ab
 
+        if not ab.asr_enabled():
+            return "none"
         parts = []
         if ab.asr_model_missing_error() is None:
             backend = ab.active_backend_id()
@@ -1725,7 +1728,8 @@ def _get_clone_prompt(
                     return hit
         # A recalled passage is materialized only when neither cache hits.
         prompt = _prompt_disk_load(key) if cacheable else None
-        if prompt is None and recalled_index is not None:
+        # Ranking just now already wrote it; a second copy would orphan the first.
+        if prompt is None and passage_file is None and recalled_index is not None:
             passage_file = _materialize_window(ref_audio, recalled_index, recalled_trimmed)
         encode_audio = ref_audio
         if passage_file is not None:
@@ -1909,8 +1913,11 @@ def generate_with_cached_ref(model, *, ref_audio, ref_text, **gen_kw):
                 if ref_audio else None
             )
         if prompt is not None:
+            from services.inference_cancellation import InferenceCancelled
             try:
                 return model.generate(voice_clone_prompt=prompt, **gen_kw)
+            except InferenceCancelled:
+                raise  # stopped on request; the voice prompt is fine
             except Exception as e:  # noqa: BLE001 — fall back to the inline ref
                 logger.warning("voice_clone_prompt generate failed; retrying inline ref: %s", e)
         with release_scope():
@@ -2040,6 +2047,9 @@ class OmniVoiceBackend(TTSBackend):
     @classmethod
     def is_available(cls) -> tuple[bool, str]:
         try:
+            from core.speechbrain_compat import install as harden_speechbrain
+
+            harden_speechbrain()
             import omnivoice.models.omnivoice  # noqa: F401
             return True, "ready"
         except Exception as e:
@@ -2314,8 +2324,8 @@ def _remember_prepared_ref(cache_key: tuple, prepared: str) -> None:
     """Cache a prepared copy, deleting the oldest copies past the limit.
 
     Each distinct reference that needs trimming leaves a temporary WAV; without
-    a bound they pile up for the life of the process. An evicted copy that is
-    still open (Windows) is left for the OS temp cleanup.
+    a bound they pile up for the life of the process. The rest go when the app
+    closes, or on a later start (services.temp_voice_copies).
     """
     _VOXCPM_REF_PREP_CACHE[cache_key] = prepared
     owned = [(key, value) for key, value in _VOXCPM_REF_PREP_CACHE.items() if value != key[0]]
@@ -2325,7 +2335,22 @@ def _remember_prepared_ref(cache_key: tuple, prepared: str) -> None:
         try:
             os.remove(value)
         except OSError:
-            pass  # still open on Windows: the OS temp cleanup removes it later
+            pass  # still open on Windows: a later start removes it
+
+
+def delete_prepared_refs() -> None:
+    """Delete the copies of people's voices this process made.
+
+    Runs at exit and when the desktop app says it is about to quit, because on
+    Windows it then kills this process and exit handlers never run.
+    """
+    for key, value in list(_VOXCPM_REF_PREP_CACHE.items()):
+        if value != key[0]:  # never the caller's own clip
+            with contextlib.suppress(OSError):
+                os.remove(value)
+
+
+atexit.register(delete_prepared_refs)
 
 
 def prepare_voxcpm_reference(kw: dict) -> None:
@@ -2408,8 +2433,14 @@ def _prepare_voxcpm_ref(
         st = os.stat(abspath)
         cache_key = (abspath, st.st_mtime_ns, st.st_size, max_s)
         cached = _VOXCPM_REF_PREP_CACHE.get(cache_key)
-        if cached is not None and (cached == abspath or os.path.exists(cached)):
+        if cached == abspath:
             return cached
+        if cached is not None:
+            with contextlib.suppress(OSError):  # gone: prepare it again below
+                # Keep it recent, or another VoiceStudio starting now could
+                # take it for a leftover (services.temp_voice_copies).
+                os.utime(cached)
+                return cached
 
         try:
             audio, sr = sf.read(abspath, dtype="float32", always_2d=True)  # (n, ch)
@@ -2480,6 +2511,7 @@ class VoxCPM2Backend(TTSBackend):
     """
 
     id = "voxcpm2"
+    honours_speed = False  # generate() never reads speed
     display_name = "VoxCPM2 (30 langs, studio 48 kHz, voice design)"
     supports_voice_design = True
     # Controllable cloning: instruct becomes the "(control)text" prefix.
@@ -2817,7 +2849,9 @@ class Caramel2Backend(TTSBackend):
                 try:
                     from services.caramel2 import MetalWorker
                     from services.caramel2.mlx_engine import CaramelEngine as MLXEngine
+                    from services.model_manager import bound_mlx_cache
 
+                    bound_mlx_cache()
                     self._model = MetalWorker(MLXEngine, root)
                     return
                 except (ImportError, OSError, RuntimeError) as exc:
@@ -2961,7 +2995,9 @@ class KittenTTSBackend(TTSBackend):
         if self._model is not None:
             return
         from kittentts import KittenTTS
+        from core.spoken_text import silence_prints
         from utils.espeak_data import ensure_espeak_data_path
+        silence_prints(getattr(KittenTTS, "generate", None))  # prints the whole text
         # #3367: espeak-ng exit(1)s the process when it cannot open its data
         # directory; resolve a path it accepts (or raise) before phonemizer
         # initializes it inside the constructor below.
@@ -3443,6 +3479,10 @@ class MLXAudioBackend(TTSBackend):
     }
     DEFAULT_MODEL_KEY = "kokoro"
 
+    # Models whose finished output is above the shared 24 kHz. As in the other
+    # VoxCPM2 engines, it skips the mastering chain, which would only colour it.
+    STUDIO_RATES = {"voxcpm2": 48000}
+
     # Languages each curated model is documented to speak, as ISO 639-1 codes.
     # Drives both the language picker and the synthesis guard, so neither can
     # offer a language the model cannot say. Custom repos stay open-ended.
@@ -3521,12 +3561,19 @@ class MLXAudioBackend(TTSBackend):
     def __init__(self):
         self._generation_lock = threading.Lock()
         self._model = None
-        self._sr = 24000  # most mlx-audio engines emit 24 kHz mono
         # Env var > persisted UI choice (#981 — Model Catalogue curated-
         # model picker) > default. Mirrors active_backend_id()'s resolution
         # order exactly so power-users can still pin a model without the UI
         # silently undoing it.
         self._model_id = self.configured_identity()
+        # Fixed with the model id, so a running job never changes rate.
+        self._sr = self.rate_for(self._model_id)
+        self.applies_own_mastering = self._sr != self.rate_for("")
+
+    @classmethod
+    def rate_for(cls, model_id: str) -> int:
+        """The rate this adapter returns for ``model_id``; most models are 24 kHz mono."""
+        return cls.STUDIO_RATES.get(cls.curated_key_for(model_id) or "", 24000)
 
     @classmethod
     def configured_identity(cls) -> str:
@@ -3611,6 +3658,9 @@ class MLXAudioBackend(TTSBackend):
                 return "qwen3-tts"
         return None
 
+    #: Kokoro mixes voices named together: "af_heart,af_bella".
+    blends_voices = True
+
     def active_preset_voices(self) -> list[str]:
         """Preset voices of the selected model: only Kokoro ships voice packs.
 
@@ -3659,6 +3709,9 @@ class MLXAudioBackend(TTSBackend):
             from utils.espeak_data import ensure_espeak_data_path
             ensure_espeak_data_path()
         from mlx_audio.tts.utils import load_model
+        from services.model_manager import bound_mlx_cache
+
+        bound_mlx_cache()
         _harden_mlx_audio_eos_ids()
         target = self._model_id
         load_kwargs = {}
@@ -3943,6 +3996,7 @@ class CosyVoiceBackend(TTSBackend):
     """
 
     id = "cosyvoice"
+    honours_speed = False  # generate() never reads speed
     display_name = "CosyVoice 3 (9 langs, zero-shot, instruct, Apache-2.0)"
     # prepare_cosyvoice_reference keeps the first _COSYVOICE_REF_MAX_S.
     max_ref_seconds = _COSYVOICE_REF_MAX_S
@@ -4894,6 +4948,31 @@ def voice_design_support(cls) -> Optional[bool]:
     return value if isinstance(value, bool) else None
 
 
+def speaks_in_default_voice(backend) -> bool:
+    """True when a request that names no voice still gets a fixed built-in one,
+    so its speaker does not depend on the seed."""
+    default = getattr(backend, "DEFAULT_VOICE", None)
+    try:
+        active = getattr(backend, "active_preset_voices", None)
+        voices = active() if callable(active) else preset_voices_of(type(backend))
+        return isinstance(default, str) and default in voices
+    except Exception:  # noqa: BLE001 — unknown means the seed may define the voice
+        return False
+
+
+def built_in_voices(backend) -> Optional[list[str]]:
+    """The voice names this engine speaks right now, or None when they cannot
+    be known: a custom MLX model, or a Kokoro folder the user chose, may bring
+    voices of its own."""
+    active = getattr(backend, "active_preset_voices", None)
+    if callable(active):
+        curated = getattr(backend, "_curated_key", None)
+        key = curated() if callable(curated) else ""
+        own_folder = key == "kokoro" and os.path.isabs(str(backend.model_identity() or ""))
+        return None if key is None or own_folder else active()
+    return preset_voices_of(type(backend))
+
+
 def preset_voices_of(cls) -> list[str]:
     """Built-in voice ids an engine class exposes for selection (empty if none)."""
     voices = getattr(cls, "PRESET_VOICES", None)
@@ -5199,7 +5278,11 @@ def get_backend_class(backend_id: str) -> type[TTSBackend]:
 def output_sample_rate(backend_id: str) -> Optional[int]:
     """Read a live rate or an adapter's declared default without loading a model."""
     try:
-        if _active_instance is not None and _active_instance_id == backend_id:
+        if backend_id == "mlx-audio":
+            # The rate belongs to the selected model, which the live instance
+            # may not hold yet.
+            rate = MLXAudioBackend.rate_for(MLXAudioBackend.configured_identity())
+        elif _active_instance is not None and _active_instance_id == backend_id:
             rate = _active_instance.sample_rate
         else:
             rate = getattr(get_backend_class(backend_id), "_DEFAULT_SAMPLE_RATE", None)

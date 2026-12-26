@@ -22,7 +22,10 @@ To keep that path **fast** despite Xet being off, the app runs a built-in
 byte ranges in flight, caps each range at 16 MB, and records every completed
 range in a resume manifest. After a dropped connection, only unfinished ranges
 are fetched again: the install retries the accelerator and resumes that
-manifest. An origin without range support remains a single stream within the
+manifest. A network or temporary server failure that comes after at least one
+new completed range does not count towards the install's five attempts, so an
+unstable connection keeps resuming; failures with nothing new still hand over to
+the plain downloader. An origin without range support remains a single stream within the
 accelerator. Before publishing the file, the accelerator checks its size and
 supported content digest: Git blob SHA-1 for 40-character ETags (including the
 Git object header), or SHA-256 for 64-character LFS ETags. A checksum mismatch
@@ -273,6 +276,11 @@ the download again immediately.
   [docs/setup/huggingface-token.md](setup/huggingface-token.md)) and retry.
 - **Very slow / stalling** — try a mirror (above), or a wired connection.
   High-performance mode only helps if RAM and bandwidth are plentiful.
+- **"An error happened while trying to locate the file on the Hub"** — read the
+  **Cause** at the end of the message. It names what stopped the download, for
+  example HTTP 403 (a VPN, proxy, firewall or wrong token), HTTP 429 (too many
+  requests; wait or add a token), a proxy that needs a sign-in, or antivirus
+  scanning the secure connection.
 - **"download finished but no model weights were found"** — the download was
   interrupted and left a partial snapshot. Delete the model in
   the engine's **Weights** list in **Model Catalogue** and install it again.

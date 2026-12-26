@@ -191,6 +191,14 @@ def invalid_media_file_detail() -> dict[str, str]:
         "hint": _HINTS["INVALID_MEDIA_FILE"],
     }
 
+def media_error_detail(exc: BaseException) -> dict[str, str] | None:
+    """The HTTP ``detail`` of an upload that holds no usable media, or None."""
+    if isinstance(exc, NoAudioTrackError):
+        return no_audio_track_detail()
+    if isinstance(exc, InvalidMediaFileError):
+        return invalid_media_file_detail()
+    return None
+
 # One-line "what to do" per docs-taxonomy key. Keys mirror error_docs_map's
 # taxonomy; the docs URL itself stays owned by error_docs_map.
 _HINTS: dict[str, str] = {
@@ -293,6 +301,23 @@ _HINTS: dict[str, str] = {
 # (setup/download.py).
 
 _OFFICIAL_HF_ENDPOINTS = {"https://huggingface.co", "https://hf.co"}
+
+
+#: REFERENCE_STT_MISSING also covers "the user turned speech to text off", where
+#: installing a model is the wrong advice. Clients recognise this wording.
+_STT_TURNED_OFF = "because speech to text is turned off"
+_REFERENCE_STT_OFF_HINT = (
+    f"This voice has no transcript, and none can be written {_STT_TURNED_OFF}. "
+    "Type what the reference clip says into the transcript box, or turn speech to "
+    "text on in Settings > Models > Speech to text, then generate again."
+)
+
+
+def public_hint_for_failure(topic: str, error: object) -> str:
+    """:func:`public_hint_for_topic`, for the cause ``error`` names."""
+    if topic == "REFERENCE_STT_MISSING" and _STT_TURNED_OFF in str(error).lower():
+        return _REFERENCE_STT_OFF_HINT
+    return public_hint_for_topic(topic)
 
 
 def public_hint_for_topic(topic: str) -> str:
@@ -1091,7 +1116,10 @@ def classify(reason: BaseException | str) -> str:
         return "BROKEN_VENV"
     # The reference clip has no transcript and no speech-to-text model exists to
     # write one (omnivoice.models.omnivoice._ReferenceAsrNotInstalled).
-    if "automatic reference transcription needs an installed speech-to-text" in low:
+    if (
+        "automatic reference transcription needs an installed speech-to-text" in low
+        or "automatic reference transcription is off because speech to text" in low
+    ):
         return "REFERENCE_STT_MISSING"
     # Last and narrowest-by-type: an engine imported a package that is not
     # installed. Every earlier no-module rule (encodings, omnivoice) wins first.
@@ -1462,6 +1490,62 @@ def describe_path_target(path: str) -> str:
 #: showing it alone tells the user nothing about what went wrong.
 #: ``str(KeyError("mgw39lx3"))`` is ``"'mgw39lx3'"`` — the repr of the key.
 _VALUE_ONLY_STR_EXCEPTIONS = (KeyError,)
+
+
+_HUB_CAUSES = {
+    "timeout": "the server did not answer in time",
+    "dns": "the server's address could not be looked up; check your DNS, VPN or firewall",
+    "tls": "the secure connection could not be verified; antivirus HTTPS scanning or a company proxy often causes this",
+    "refused": "the connection was refused; check your proxy, VPN or firewall",
+}
+
+
+def _http_status_cause(status: int) -> str:
+    if status == 403:
+        why = "access was refused; a VPN, proxy, firewall or wrong token can cause this"
+    elif status == 407:
+        why = "your proxy needs a sign-in"
+    elif status == 429:
+        why = "too many requests from your network; wait a few minutes, or add a Hugging Face token in Settings"
+    elif status >= 500:
+        why = "the server has a problem; try again later"
+    else:
+        why = "the server did not accept the request"
+    return f"HTTP {status}: {why}"
+
+
+def hub_failure_cause(exc: BaseException) -> str:
+    """What really stopped a Hugging Face download, or ``""`` when already said.
+
+    huggingface_hub wraps every failed lookup (HTTP 403 or 429, a TLS or DNS
+    error, a proxy) in one ``LocalEntryNotFoundError`` that only says to check
+    the connection. The wrapped exception holds the answer. Only its type and
+    HTTP status are used, never its text, which can carry a signed URL.
+    """
+    if type(exc).__name__ != "LocalEntryNotFoundError":
+        return ""
+    chain: list[BaseException] = []
+    current = exc.__cause__ or exc.__context__
+    while current is not None and current not in chain and len(chain) < 8:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    if not chain:
+        return ""
+    for error in chain:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if isinstance(status, int):
+            return f"Cause: {_http_status_cause(status)}."
+        name = type(error).__name__
+        if name == "OfflineModeIsEnabled":
+            return "Cause: offline mode is on (HF_HUB_OFFLINE); turn it off to download."
+        if name == "FileMetadataError":
+            return "Cause: the server's answer left out the file details; a mirror or proxy may be changing it."
+        if name == "ProxyError":
+            return "Cause: your proxy did not pass the connection on; check its address and sign-in."
+    from services.endpoint_race import _classify_probe_error
+
+    known = _HUB_CAUSES.get(_classify_probe_error(chain[0]))
+    return f"Cause: {known or type(chain[0]).__name__}."
 
 
 def describe_exception(exc: BaseException) -> str:

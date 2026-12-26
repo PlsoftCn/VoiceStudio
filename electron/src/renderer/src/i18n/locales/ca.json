@@ -944,7 +944,8 @@
     "failed": "No s' ha pogut canviar el motor. Torneu a provar.",
     "empty": "Encara no hi ha motors ni models per a aquesta família.",
     "modelsInstalled": "{{installed}} de {{count}} instal· lats",
-    "dictation_enabled": "Habilita el dictat"
+    "dictation_enabled": "Habilita el dictat",
+    "asr_enabled": "Activa la conversió de veu a text"
   },
   "modelMaintenance": {
     "freeSpace": "Allibera {{size}} més per instal·lar el model.",
@@ -1278,6 +1279,9 @@
     "issue_fast_solution": "Escolteu primer. Si sona massa ràpid, escurceu el text o esteneu el seu interval, llavors regenereu aquest segment.",
     "issue_source_slice": "No hi ha cap clip d’origen net de 3–15 s per a aquesta línia.",
     "issue_source_slice_solution": "Editeu-ne l’interval de temps o trieu un altre mode de coincidència de veu i torneu a generar.",
+    "issue_voice_missing": "La veu desada s’ha suprimit.",
+    "issue_voice_missing_solution": "Trieu una altra veu i torneu a generar.",
+    "voice_deleted": "La veu desada s’ha suprimit. Trieu una altra veu i torneu a generar.",
     "regen_one": "Regenera aquest segment…",
     "export_destination_hint": "Exporta obre una finestra per a escollir el nom de fitxer i la carpeta.",
     "export_saved": "Fitxer desat",
@@ -1441,6 +1445,7 @@
     "data_move_error_rollback_incomplete": "El moviment ha fallat. Les vostres dades originals s' han mantingut, però VoiceStudio no ha pogut acabar la recuperació. Comproveu el motor i el destí abans de tornar- ho a provar amb una carpeta buida.",
     "data_move_error_target_not_empty": "Escolliu una carpeta buida per tal que no es puguin sobreescriure els fitxers existents.",
     "data_move_error_nested_path": "Escolliu una carpeta fora de la carpeta de dades actual VoiceStudio.",
+    "data_move_error_inside_app_folder": "Aquesta carpeta és dins de la carpeta de l'aplicació, que les actualitzacions substitueixen. Trieu un altre lloc.",
     "data_move_error_insufficient_space": "Aquesta unitat no té prou espai lliure per a moure.",
     "data_move_error_local_only": "Les dades només es poden moure per al motor local.",
     "data_move_error_backend_not_managed": "Tanca el dorsal iniciat per separat, llavors deixa que VoiceStudio l' iniciï abans de moure les dades.",
@@ -2843,6 +2848,7 @@
     "free_space": "{{free}} GiB lliure en aquesta unitat; almenys {{needed}} GiB necessari per a l' execució"
   },
   "asr_missing": {
+    "off": "La conversió de veu a text està desactivada.",
     "add_file": "Afegeix un fitxer de model…",
     "message": "No s' ha instal· lat cap model de veu a text - aquesta característica en necessita un per a transcriure l' àudio.",
     "download": "Baixa {{label}}",

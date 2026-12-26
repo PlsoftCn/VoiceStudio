@@ -1,23 +1,24 @@
 # MCP server — let agents speak in your voice
 
 VoiceStudio ships an [MCP](https://modelcontextprotocol.io/) server so AI agents
-(Claude Code, Cursor, …) can synthesize speech, clone voices, transcribe audio,
-and list your voices — locally, in a voice you choose per agent. The server is
-**mounted on the running backend** at `/mcp`, so there's nothing extra to
-start once VoiceStudio is open.
+(Claude Code, Cursor, …) can synthesize speech, generate songs, clone voices,
+transcribe audio, and list your voices — locally, in a voice you choose per
+agent. The server is **mounted on the running backend** at `/mcp`, so there's
+nothing extra to start once VoiceStudio is open.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
 | `generate_speech` | Turns text into WAV by default, using the agent-bound voice unless `profile_id` is supplied. An omitted `language` uses the profile language; explicit `Auto` overrides it. In `files` or `both` mode, `format="opus"` or `"ogg"` provides Ogg/Opus at both `audio_url` and `output_path`; ffmpeg must be installed. Optional `paragraph_gap_ms` (0–5000) and `trim_engine_silence` add narration pauses ([Paragraph gaps](expressive-speech.md#paragraph-gaps)); `[pause 800ms]`, `[slow]`, `[fast]`, `[emphasis]` and `[spell]` in the text work too. |
+| `generate_music` | Generates a complete 48 kHz stereo song or instrumental locally with ACE Music v1 Flash from `prompt` and optional `lyrics`; `duration` is 1–600 s, `seed` repeats a take, `score` plans an ABC score first and `direction` adds genre, mood, instruments, bpm, key, language or singer direction. The WAV is returned in the configured output mode. Requires ACE Music installed and its model terms accepted in the Music workspace; a call waits for the render and can take minutes on a small GPU. |
 | `clone_voice` | reference audio (base64, or a `ref_audio_path` under the base path) → new voice profile. Returns a `profile_id` for use with `generate_speech`. |
 | `describe_voice` | Maps free text to design attributes (gender, age, pitch, style, accent) and reports words it could not map, without saving anything. |
 | `design_voice` | Creates a **design** profile from a matching description, saves that description on the profile, and returns its `profile_id` for `generate_speech`. Its stable, fixed-seed identity sample renders while saving, or on first use if the engine is not ready. Descriptions mapping to no attribute are refused. |
 | `transcribe` | audio (base64, or an `audio_path` under the base path) → text (646 languages). |
 | `list_voices` / `list_personalities` / `list_languages` | enumerate what's available. |
 | `check_health` | backend status + active GPU device. |
-| `list_engines` | Installed TTS / ASR / LLM engines and which is active. |
+| `list_engines` | TTS / ASR / LLM engines: which are available, which is active, why one is not, and what each can do. A capability that is not listed is not supported. The full inventory with disk use and diagnostics stays at `GET /engines`. |
 | `search_gallery_voices` | Search the local voice gallery by `query` / `category` (`limit` 1–100). Gallery entries are not profiles; save one as a profile in the app to speak with it. |
 | `list_projects` / `get_project` | Saved studio projects (`limit` 1–200) and one project's detail. A `state` over about 20 KB is replaced by `state_omitted`. |
 | `list_history` / `get_generation` | Recent generations (no audio bytes; text clipped to 500 characters, `limit` 1–50) and one take with its full text. |
@@ -28,8 +29,8 @@ start once VoiceStudio is open.
 Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and a title, so clients can auto-approve the
 read-only ones. No tool is destructive, and all stay on the local backend
-(`openWorldHint: false`). `generate_speech`, `clone_voice`, `design_voice` and
-`start_dub_prep` create data and are not read-only.
+(`openWorldHint: false`). `generate_speech`, `generate_music`, `clone_voice`,
+`design_voice` and `start_dub_prep` create data and are not read-only.
 
 There is no MCP translate tool: the backend's translate route defaults to an
 online provider, which would break local-first, so translation stays in the app.
@@ -70,8 +71,8 @@ tool by path:
 
 | Variable | Values | Effect |
 |---|---|---|
-| `OMNIVOICE_MCP_OUTPUT_MODE` | `resources` (default) · `files` · `both` | `resources` returns `wav_base64` inline (the original contract). `files` returns `audio_url` (the render served at `/audio/<audio_id>.<format>`) and, when a base path is set, `output_path` — the requested format written into that directory. `both` returns everything (the inline data is always WAV). |
-| `OMNIVOICE_MCP_TIMEOUT_S` | seconds (default: follows the backend) | How long a tool waits on the backend. Unset, each tool waits as long as the backend itself would, plus 30 s, and never less than 120 s. `transcribe` follows the larger of `OMNIVOICE_ASR_TRANSCRIBE_TIMEOUT_S` (300 s by default) and the uploaded audio duration times `OMNIVOICE_ASR_TIMEOUT_REALTIME_FACTOR` (default 2, 0 disables scaling), with queue time included. Both file and base64 uploads are probed locally; unknown duration uses the floor. Remote MCP hosts should have ffprobe installed and matching ASR settings; an explicit MCP timeout remains authoritative. `generate_speech` follows the backend's queue wait (`OMNIVOICE_GPU_QUEUE_TIMEOUT_S`, 1,800 s by default) plus the larger of `OMNIVOICE_GENERATE_TIMEOUT_S` and `OMNIVOICE_CPU_GENERATE_TIMEOUT_S`, plus 1 s per 40 characters past 1,200. The agent then gets the backend's own timeout error instead of an empty one. Set this to use one fixed wait for every tool. On a machine that hasn't downloaded the OmniVoice model yet, the first `generate_speech` also downloads it (about 2.3 GB) inside the backend's budget: install the model first (first-run setup, or Model Catalogue) or raise `OMNIVOICE_GENERATE_TIMEOUT_S` before the first call. |
+| `OMNIVOICE_MCP_OUTPUT_MODE` | `resources` (default) · `files` · `both` | `resources` returns `wav_base64` inline (the original contract). `files` returns `audio_url` (the render served at `/audio/<audio_id>.<format>`, on the address the agent used for `/mcp`; send the same PIN or key to open it) and, when a base path is set, `output_path` — the requested format written into that directory. `both` returns everything (the inline data is always WAV). |
+| `OMNIVOICE_MCP_TIMEOUT_S` | seconds (default: follows the backend) | How long a tool waits on the backend. Unset, each tool waits as long as the backend itself would, plus 30 s, and never less than 120 s. `transcribe` follows the larger of `OMNIVOICE_ASR_TRANSCRIBE_TIMEOUT_S` (300 s by default) and the uploaded audio duration times `OMNIVOICE_ASR_TIMEOUT_REALTIME_FACTOR` (default 2, 0 disables scaling), with queue time included. Both file and base64 uploads are probed locally; unknown duration uses the floor. Remote MCP hosts should have ffprobe installed and matching ASR settings; an explicit MCP timeout remains authoritative. `generate_speech` follows the backend's queue wait (`OMNIVOICE_GPU_QUEUE_TIMEOUT_S`, 1,800 s by default) plus the larger of `OMNIVOICE_GENERATE_TIMEOUT_S` and `OMNIVOICE_CPU_GENERATE_TIMEOUT_S`, plus 1 s per 40 characters past 1,200. `generate_music` waits for the same queue timeout plus the music route's 900 s render budget and 15 s per requested second. The agent then gets the backend's own timeout error instead of an empty one. Set this to use one fixed wait for every tool. On a machine that hasn't downloaded the OmniVoice model yet, the first `generate_speech` also downloads it (about 2.3 GB) inside the backend's budget: install the model first (first-run setup, or Model Catalogue) or raise `OMNIVOICE_GENERATE_TIMEOUT_S` before the first call. |
 | `OMNIVOICE_MCP_BASE_PATH` | a directory | The **security boundary** for file-shaped traffic. `transcribe(audio_path=…)`, `clone_voice(ref_audio_path=…)` and `start_dub_prep(media_path=…)` read only from inside it (relative paths resolve against it, absolute paths must already lie within it, symlinks are resolved before the check), and files mode writes only into it. With no base path configured, path arguments are refused with a reason. |
 
 `generate_speech(format="wav")` remains the default; `format="ogg"` and
@@ -284,7 +285,8 @@ retains HTTP authentication requirements.
 Hermes can read replies aloud through VoiceStudio's [speech API](agentic-voice.md).
 This works independently of MCP and its per-agent voice settings.
 
-1. Keep VoiceStudio running with OmniVoice installed and a saved voice.
+1. Keep VoiceStudio running with a speech engine set up and a saved voice.
+   `tts-1` below uses the engine that is active in the app.
 2. In **Edit voice profile**, click **Copy voice ID**. Alternatively, open
    [the local voice list](http://localhost:3900/v1/audio/voices), find your
    profile by name and copy its `voice_id`. Skip entries marked `openai_alias`.
@@ -295,7 +297,7 @@ This works independently of MCP and its per-agent voice settings.
 tts:
   provider: "openai"
   openai:
-    model: "omnivoice"
+    model: "tts-1"
     voice: "<your VoiceStudio voice id>"
     base_url: "http://localhost:3900/v1"
     api_key: "not-needed-locally"
@@ -318,7 +320,8 @@ assistant message after each turn, including any code and sensitive text in
 that message. It sends the message to your local VoiceStudio instance. Use
 headphones if others are nearby. No MCP connection is required.
 
-Keep VoiceStudio running with OmniVoice installed. Install Python 3 and put
+Keep VoiceStudio running with a speech engine set up; the script (`tts-1`) uses
+the engine that is active in the app. Install Python 3 and put
 `ffplay` on your PATH. Save the following as `~/.claude/speak.py` and replace
 the [voice ID](#hermes-speak-every-reply). The script uses only Python's
 standard library. It shares a lock file beside the script across sessions so
@@ -348,7 +351,7 @@ if os.environ.get("OMNIVOICE_API_KEY"):
 
 def speak(chunk):
     body = json.dumps({
-        "model": "omnivoice", "voice": "<your VoiceStudio voice id>",
+        "model": "tts-1", "voice": "<your VoiceStudio voice id>",
         "input": chunk, "response_format": "wav"
     })
     # Allow for model loading, queueing and synthesis. Never follow redirects.
@@ -356,7 +359,8 @@ def speak(chunk):
         client.request("POST", "/v1/audio/speech", body, headers)
         response = client.getresponse()
         if response.status != 200:
-            raise RuntimeError(f"VoiceStudio HTTP {response.status}")
+            detail = response.read(2000).decode("utf-8", "replace")
+            raise RuntimeError(f"VoiceStudio HTTP {response.status}: {detail}")
         audio = response.read()
     with wave.open(io.BytesIO(audio), "rb") as wav:
         duration = wav.getnframes() / wav.getframerate()

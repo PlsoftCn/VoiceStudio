@@ -873,6 +873,23 @@ def test_weights_download_stops_when_endpoint_does_not_change(monkeypatch):
     assert not si._weights_present(spec)
 
 
+def test_weights_download_failure_names_the_cause_the_library_hides(monkeypatch):
+    import httpx
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from services import endpoint_race
+
+    def download(**kwargs):
+        raise LocalEntryNotFoundError("Please check your connection") from httpx.ProxyError("x")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(endpoint_race, "reselect_after_failure", lambda *a: False)
+    monkeypatch.setattr("services.token_resolver.resolve", lambda: None)
+    spec = _mk_spec(weights_repo_id="Example/Weights")
+    with pytest.raises(si._StepError, match="Please check your connection Cause: your proxy"):
+        si._step_fetch_weights(spec, si._new_job(spec.engine_id))
+
+
 class _DownloadRecorder:
     """Stand-in for snapshot_download that remembers the kwargs it was given."""
 
@@ -1794,7 +1811,7 @@ def test_rocm_args_never_reach_engines_without_a_known_torch(monkeypatch):
     argvs = _capture_install_argvs(monkeypatch, family="rocm")
     for engine_id in _ALL_SPEC_IDS:
         spec = si.get_spec(engine_id)
-        if si._spec_torch_versions(spec) is not None:
+        if si._spec_torch_versions(spec) is not None or spec.rocm_torch:
             continue
         argvs.clear()
         si._step_install_deps(spec, si._new_job(engine_id))

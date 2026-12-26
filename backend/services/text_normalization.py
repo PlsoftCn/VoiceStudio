@@ -24,10 +24,10 @@ Design rules (load-bearing):
     know may be listed in ``_NATIVE_VERBALIZERS`` and spoken by its own small
     module (Malayalam, Urdu and Bengali today); any other language keeps its digits.
     Clock times / ordinals / currency are English and Portuguese (their spoken form is
-    language-specific); decimals only for locales whose num2words rendering
-    was vetted. CJK scripts pass through the safety filters untouched — no
-    CJK punctuation is stripped and no words are injected into unsegmented
-    text.
+    language-specific); marked ordinals ("1.º", "2ª") are Spanish, Portuguese
+    and Italian; decimals only for locales whose num2words rendering was vetted.
+    CJK scripts pass through the safety filters untouched — no CJK punctuation
+    is stripped and no words are injected into unsegmented text.
   * **Markup-safe.** The single-bracket grammar (``[voice:…]``, ``[pause …]``,
     SSML-lite) and inline ``[[…]]`` pronunciation overrides are never touched:
     the language passes skip every ``[…]`` span (same shape as chunked_tts's
@@ -647,7 +647,8 @@ _TIME_RE = re.compile(r"(?<![\w:.,/$%*+-])([01]?\d|2[0-3]):([0-5]\d)(?![\w:/%*+-
 # EN-only ordinal, suffix verified in the callback ("2th" stays as-is).
 _ORDINAL_RE = re.compile(r"(?<![\w.,:/$%*+-])(\d{1,4})(st|nd|rd|th)(?![\w:/%*+-])(?![.,]\d)")
 
-# EN-only dollars: $N or $N.CC. "$1,000" and "$5.5" are blocked by the
+# EN-only dollars, pounds and euros: $N or $N.CC (any decimals before a scale
+# word: "$1.5 million"). "$1,000" and a bare "$5.5" are blocked by the
 # lookahead; a period or comma that ends the sentence or clause is not, the
 # same guard the integer and decimal rules use ("It costs $5." is spoken).
 # A following scale word is captured so it is read before the unit
@@ -666,12 +667,32 @@ _SOFT_GAP = r"(?:[ \u00a0\u202f]?\n[ \u00a0\u202f]?(?=[a-z])|[ \u00a0\u202f])"
 # left alone instead of becoming "five dollars*three" (see the boundary note
 # above _TIME_RE).
 _AMOUNT_START = r"(?<![\w.,:/$%*+])(?<!(?<!\w)-)"
-_SCALE_END = r"(?!\w|-(?!R?\$))"
+_SCALE_END = r"(?!\w|-(?!R?[$£€]))"
+_EN_SCALE = r"(?i:thousand|million|billion|trillion)"
+_PT_SCALE = r"(?i:mil|milh(?:ão|ões)|bilh(?:ão|ões)|trilh(?:ão|ões))"
+
+
+def _price_fraction(scale: str) -> str:
+    """Digits after a price's decimal mark: two are cents, and any other count
+    is only read before a scale word ("$1.5 million", never "$1.5")."""
+    return r"(\d{2}|\d{1,6}(?=" + _SOFT_GAP + scale + _SCALE_END + "))"
+
+
+# One pattern for every sign, so both sides of a mixed range ("£5-$10") are
+# matched in the text as written. A space-grouped amount ("£1 250") is rejected
+# whole; _grouped_spans keeps the later rules off its groups.
 _CURRENCY_RE = re.compile(
-    _AMOUNT_START + r"\$(\d{1,6})(?:\.(\d{2}))?(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
-    r"(?:" + _SOFT_GAP + r"((?i:thousand|million|billion|trillion))" + _SCALE_END
-    + r"(?:" + _SOFT_GAP + r"(?i:dollars)(?!\w))?)?"
+    _AMOUNT_START + r"[$£€](?!\d{1,3}(?: \d{3})+(?!\w))"
+    r"(\d{1,6})(?:\." + _price_fraction(_EN_SCALE) + r")?(?![\w:/%*+])(?!-(?!R?[$£€]))(?![.,]\d)"
+    r"(?:" + _SOFT_GAP + r"(" + _EN_SCALE + r")" + _SCALE_END
+    + r"(" + _SOFT_GAP + r"(?i:dollars|pounds|euros?)(?!\w))?)?"
 )
+# sign -> one unit, several units, one hundredth, several hundredths
+_CURRENCY_UNITS = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "£": ("pound", "pounds", "penny", "pence"),
+    "€": ("euro", "euros", "cent", "cents"),
+}
 
 # Portuguese clock times: 14h30, 14h, 14:30. Rejects durations (14:30:00).
 _PT_TIME_RE = re.compile(
@@ -683,8 +704,9 @@ _PT_TIME_RE = re.compile(
 # A grouped amount glued to `*` is rejected whole, so no shorter part of it matches.
 _BRL_CURRENCY_RE = re.compile(
     _AMOUNT_START + r"R\$\s*(?!\d{1,3}(?:[.\u00a0\u202f ]\d{3})+(?:,\d+)?\*)"
-    r"(\d{1,3}(?:[.\u00a0\u202f ]\d{3})+|\d{1,6})(?:,(\d{2}))?(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
-    r"(?:" + _SOFT_GAP + r"((?i:mil|milh(?:ão|ões)|bilh(?:ão|ões)|trilh(?:ão|ões)))" + _SCALE_END
+    r"(\d{1,3}(?:[.\u00a0\u202f ]\d{3})+|\d{1,6})(?:," + _price_fraction(_PT_SCALE) + r")?"
+    r"(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
+    r"(?:" + _SOFT_GAP + r"(" + _PT_SCALE + r")" + _SCALE_END
     + r"(?:" + _SOFT_GAP + r"(?:(?i:de)" + _SOFT_GAP + r")?(?i:reais)(?!\w))?)?"
 )
 
@@ -718,6 +740,72 @@ _DATE_MONTH_RE = {
     code: re.compile(r"\.\s+(?:" + months + r")(?![^\W_])", re.IGNORECASE)
     for code, months in _DATE_MONTHS.items()
 }
+# French, Italian and Portuguese count the days of a month with cardinals, except
+# the first: "le 1 mai" is "le premier mai", "il 1 maggio" is "il primo maggio"
+# and "1 de maio" is "primeiro de maio". A range may share the month ("du 1 au 3
+# mai"). Only on one line, so a heading's number is not joined to the next line
+# ("Chapitre 1\nMars ..."). An elided article ("l'1 maggio") goes with "uno", so it
+# is left to the integer rule.
+_FIRST_OF_MONTH_RE = {
+    code: re.compile(
+        r"(?<![\w.,:/$%*+-])(?<!\w['\u2019])(1)" + mark + r"(?=[^\S\n]+"
+        r"(?:" + joiner + r"[^\S\n]+(?:[12]?\d|3[01])[^\S\n]+)?(?:" + months + r")(?!\w))",
+        re.IGNORECASE,
+    )
+    for code, mark, joiner, months in (
+        ("fr", r"(?:er)?", r"(?:au|et)",
+         r"janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre"),
+        ("it", r"[°º]?", r"(?:al|e)",
+         r"gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre"
+         r"|novembre|dicembre"),
+        ("pt", r"[°º]?", r"(?:a|e)",
+         r"de[^\S\n]+(?:janeiro|fevereiro|março|abril|maio|junho|julho|agosto|setembro"
+         r"|outubro|novembro|dezembro)"),
+    )
+}
+_FIRST_WORD = {"fr": "premier", "it": "primo", "pt": "primeiro"}
+# Spanish, Portuguese and Italian ordinals: "1.º", "2ª", and Spanish "3.er".
+# "º" without a period also writes degrees ("30º a la sombra"), and "°" usually
+# does, so those two need a noun after them that is counted with ordinals
+# ("1º lugar", "2° piano"); any other one is left as written.
+_ORDINAL_NOUNS = {
+    "es": r"lugar|puesto|piso|año|siglo|capítulo|trimestre|semestre|premio",
+    "pt": r"lugar|andar|ano|século|capítulo|trimestre|semestre|pr[êé]mio|turno|dia",
+    "it": r"posto|piano|anno|secolo|capitolo|trimestre|semestre|premio",
+}
+_ORDINAL_MARK_RE = {
+    code: re.compile(
+        r"(?<![\w.,:/$%*+–-])(\d{1,2})(?:\.?(ª)|\.º" + (r"|\.?(er)" if code == "es" else "")
+        + r"|[º°](?=[^\S\n]+(?i:" + nouns + r")(?!\w)))"
+        r"(?:(?=-(?i:feira)(?!\w))|(?![\w:/%*+–-])(?![.,]\d)(?![^\S\n]+[–-]\d))",
+    )
+    for code, nouns in _ORDINAL_NOUNS.items()
+}
+# Spanish drops the last vowel before a masculine noun ("primer lugar") but not
+# before other words ("el primero de mayo", "quedó primero ayer"). This list only
+# picks the form, so it also holds nouns that could follow degrees.
+_ES_SHORT_ORDINAL_RE = re.compile(
+    r"(?:[^\S\n]+|[^\S\n]?\n[^\S\n]?(?-i:(?=[^\W\d_A-ZÁÉÍÓÚÑ])))(?:" + _ORDINAL_NOUNS["es"] + r"|acto|álbum|aniversario|apartado|artículo|asalto"
+    r"|bloque|caso|ciclo|concurso|congreso|curso|día|disco|domingo|ejemplo|ejercicio|encuentro"
+    r"|episodio|equipo|examen|festival|gol|grado|grupo|hijo|intento|jueves|juego|libro|lunes|martes"
+    r"|mes|miércoles|minuto|ministro|módulo|mundo|nivel|número|párrafo|partido|paso|período|periodo"
+    r"|plano|plato|proyecto|punto|sábado|sector|set|tema|tercio|tiempo|tomo|torneo|tramo"
+    r"|turno|viaje|viernes|volumen)(?!\w)",
+    re.IGNORECASE,
+)
+# "3ª" is also short for the weekday "terça", unlike the other days, whose short
+# form is the plain ordinal ("de 2ª a 6ª"), so on its own it is left as written
+# and it is only "terceira" before one of these nouns.
+_PT_WEEKDAY_RE = re.compile(r"(?:-|[^\S\n]+)feira(?!\w)", re.IGNORECASE)
+_PT_THIRD_RE = re.compile(
+    r"[^\S\n]+(?:vez|edição|série|temporada|etapa|fase|parte|classe|turma|divisão|pessoa"
+    r"|geração|posição|colocação|rodada|guerra|idade|via)(?!\w)", re.IGNORECASE)
+# The integer rule must not speak the number and leave the mark ("cien.º").
+_DOTTED_ORDINAL_RE = re.compile(r"\.(?:[ºª]|er(?!\w))")
+# The end of a range ("1.º-2.º", "1.º– 2.º"): both numbers stay as written.
+_ORDINAL_RANGE_RE = re.compile(r"(?:[ºª°]|er)(?:[–-][^\S\n]*|[^\S\n]+[–-])$")
+# num2words' own forms are misspelled ("décimoprimero", "quadragésimo").
+_ES_ORDINAL_FIXES = {"décimoprimero": "undécimo", "décimosegundo": "duodécimo"}
 # Space-grouped thousands ("1 234", "10 000", "1 234,5", "12 500 %") in the
 # locales that also group with a period. The run is kept as written, like
 # "1,000" in English; without this the percent and integer rules read the
@@ -732,15 +820,35 @@ _SPACE_GROUP_RE = re.compile(
 # is "000" ("10 000", "12 345 000", "12 000%") is kept whole there, with every
 # earlier 3-digit group included: a "000" group never starts a number of its
 # own, and the integer rule used to speak the leading group and leave the zeros
-# behind ("ten 000", or "345 000" split off "12 345 000").
-_EN_SPACE_GROUP_RE = re.compile(
-    r"(?<![\w.,:/$%-])-?\d{1,3}(?: \d{3})*(?: 000)(?:\s?%)?(?![\w:/%-])(?![.,]\d)"
-)
+# behind ("ten 000", or "345 000" split off "12 345 000"). Right after a currency
+# sign the run is one price whatever its last group is ("£1 250", "€1 250.50").
+# Matched in two steps: one pattern would rescan the rest of a long run from
+# each of its groups, which is quadratic when the run has no "000".
+_EN_SPACE_RUN_RE = re.compile(r"(?<![\w.,:/$%-])(-?\d{1,3})(?: \d{3})+")
+_EN_SPACE_GROUP_END_RE = re.compile(r" 000(?:\s?%)?(?![\w:/%-])(?![.,]\d)")
+# Check the Unicode category in Python so unsupported currency signs follow
+# the same rule here as in _safe. Keep this scan independent of the 000 rule
+# which can otherwise consume only the prefix of a price like ₹12 000 345.
+_EN_GROUPED_PRICE_RE = re.compile(r"[^\w\s]\d{1,3}(?: \d{3})+(?!\w)(?:\.\d+)?")
+
+
+def _en_space_group_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for run in _EN_SPACE_RUN_RE.finditer(text):
+        # Every group after the first is a space and three digits.
+        for start in range(run.end() - 4, run.end(1) - 1, -4):
+            if end := _EN_SPACE_GROUP_END_RE.match(text, start):
+                spans.append((run.start(), end.end()))
+                break
+    return spans
 
 
 def _grouped_spans(text: str, lang: str) -> list[tuple[int, int]]:
     if lang == "en":
-        return [g.span() for g in _EN_SPACE_GROUP_RE.finditer(text)]
+        spans = _en_space_group_spans(text)
+        spans.extend((g.start() + 1, g.end()) for g in _EN_GROUPED_PRICE_RE.finditer(text)
+                     if unicodedata.category(text[g.start()]) == "Sc")
+        return spans
     if lang not in _COMMA_DECIMAL_LANGS:
         return []
     return [g.span() for g in _SPACE_GROUP_RE.finditer(text)]
@@ -798,10 +906,22 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         whole = m.group(1).partition(".")[0]
         if _glued_to_mark(m) or (_leading_zero(whole) and not clock):
             return m.group(0)
+        # A number behind any currency sign no rule above has spoken ("€5" in
+        # Dutch, "₹250", "£5.5") stays an amount: "€vijf" is not readable.
+        if m.start() and unicodedata.category(m.string[m.start() - 1]) == "Sc":
+            return m.group(0)
         try:
             return render(m)
         except Exception:  # noqa: BLE001 — conservative: never mangle
             return m.group(0)
+
+    def _scaled_amount(whole: int, fraction: Optional[str]) -> str:
+        spoken = num2words(whole, lang=lang)
+        if not int(fraction or 0):
+            return spoken
+        # num2words goes through a float, which misreads a long fraction after
+        # a large whole part, so the fraction is read on its own ("zero point five").
+        return f"{spoken} {num2words(float(f'0.{fraction}'), lang=lang).partition(' ')[2]}"
 
     if lang == "en":
         def _time(m: re.Match) -> str:
@@ -827,25 +947,24 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         text = _ORDINAL_RE.sub(lambda m: _safe(m, _ordinal), text)
 
         def _currency(m: re.Match) -> str:
-            dollars = int(m.group(1))
+            one, many, cent, cents_word = _CURRENCY_UNITS[m.group(0)[0]]
+            whole = int(m.group(1))
+            cents = int(m.group(2) or 0)
             if m.group(3):
                 # "$2.50 million" is "two point five million dollars".
-                cents = int(m.group(2) or 0)
-                amount = float(f"{dollars}.{m.group(2)}") if cents else dollars
-                return f"{num2words(amount, lang='en')} {m.group(3)} dollars"
-            unit = "dollar" if dollars == 1 else "dollars"
-            spoken = f"{num2words(dollars, lang='en')} {unit}"
-            if m.group(2) is None:
-                return spoken
-            cents = int(m.group(2))
+                amount = _scaled_amount(whole, m.group(2))
+                # Drop a repeated unit, but only this sign's own.
+                extra = m.group(4) or ""
+                if extra.strip().lower().startswith(one):
+                    extra = ""
+                return f"{amount} {m.group(3)} {many}{extra}"
+            spoken = f"{num2words(whole, lang='en')} {one if whole == 1 else many}"
             # "$0.50" is "fifty cents" and "$5.00" is "five dollars": the
             # zero part is not spoken ("zero dollars, fifty cents").
             if cents == 0:
                 return spoken
-            if dollars == 0:
-                return f"{num2words(cents, lang='en')} {'cent' if cents == 1 else 'cents'}"
-            amount = float(f"{m.group(1)}.{m.group(2)}")
-            return num2words(amount, lang="en", to="currency", currency="USD")
+            spoken_cents = f"{num2words(cents, lang='en')} {cent if cents == 1 else cents_word}"
+            return spoken_cents if whole == 0 else f"{spoken}, {spoken_cents}"
 
         text = _CURRENCY_RE.sub(lambda m: _safe(m, _currency), text)
 
@@ -874,13 +993,12 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
                 return m.group(0)
             reais = int(raw_whole)
             if m.group(3):
-                cents = int(m.group(2) or 0)
-                amount = float(f"{reais}.{m.group(2)}") if cents else reais
+                amount = _scaled_amount(reais, m.group(2))
                 if m.group(3).lower() == "mil":
                     # "R$ 1 mil" is "mil reais", not "um mil reais".
-                    lead = "" if amount == 1 else f"{num2words(amount, lang='pt')} "
+                    lead = "" if amount == "um" else f"{amount} "
                     return f"{lead}{m.group(3)} reais"
-                return f"{num2words(amount, lang='pt')} {m.group(3)} de reais"
+                return f"{amount} {m.group(3)} de reais"
             if reais == 1:
                 unit = "real"
             elif reais >= 1_000_000 and reais % 1_000_000 == 0:
@@ -939,13 +1057,48 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         text = _PERCENT_RE.sub(lambda m: _safe(m, _percent), text)
 
     if lang in _DECIMAL_LANGS:
+        grouped_decimals = _grouped_spans(text, lang)
+
         def _decimal(m: re.Match) -> str:
             whole, fraction = m.group(1), m.group(2)
-            if _thousands_group(lang, fraction):
+            if _thousands_group(lang, fraction) or _in_span(m, grouped_decimals):
                 return m.group(0)
             return _spoken_decimal(whole, fraction)
 
         text = _DECIMAL_RE.sub(lambda m: _safe(m, _decimal), text)
+
+    def _ends_ordinal_range(m: re.Match) -> bool:
+        return lang in _ORDINAL_MARK_RE and bool(
+            _ORDINAL_RANGE_RE.search(m.string[max(0, m.start() - 8):m.start()]))
+
+    if lang in _FIRST_OF_MONTH_RE:
+        text = _FIRST_OF_MONTH_RE[lang].sub(
+            lambda m: m.group(0) if _ends_ordinal_range(m)
+            else _safe(m, lambda _: _FIRST_WORD[lang]), text)
+
+    def _marked_ordinal(m: re.Match) -> str:
+        n = int(m.group(1))
+        if _ends_ordinal_range(m):
+            return m.group(0)
+        feminine, short = m.group(2), lang == "es" and m.group(3)
+        if n == 0 or (short and n % 10 not in (1, 3)) or (short and n == 11):
+            return m.group(0)
+        if lang == "pt" and n == 3 and feminine:
+            if _PT_WEEKDAY_RE.match(m.string, m.end()):
+                return "terça"
+            if not _PT_THIRD_RE.match(m.string, m.end()):
+                return m.group(0)
+        spoken = num2words(n, lang=lang, to="ordinal")
+        if lang == "es":
+            spoken = _ES_ORDINAL_FIXES.get(spoken, spoken).replace("quadr", "cuadr")
+        if feminine:
+            return " ".join(word[:-1] + "a" for word in spoken.split())
+        if lang == "es" and n % 10 in (1, 3) and n != 11:
+            short = short or _ES_SHORT_ORDINAL_RE.match(m.string, m.end())
+        return spoken[:-1] if short else spoken
+
+    if lang in _ORDINAL_MARK_RE:
+        text = _ORDINAL_MARK_RE[lang].sub(lambda m: _safe(m, _marked_ordinal), text)
 
     month_re = _DATE_MONTH_RE.get(lang)
     grouped = _grouped_spans(text, lang)
@@ -961,6 +1114,9 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         if _leading_zero(raw):
             return m.group(0)
         if _in_span(m, grouped):
+            return m.group(0)
+        if _ends_ordinal_range(m) or (
+                lang in _ORDINAL_MARK_RE and _DOTTED_ORDINAL_RE.match(m.string, m.end())):
             return m.group(0)
         n = int(raw)
         if month_re and 1 <= n <= 31 and month_re.match(text, m.end()):
@@ -1089,12 +1245,18 @@ def _vietnamese_numbers(text: str) -> str:
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
+# Every way pasted text can end a line, as "\n".
+_LINE_BREAK_RE = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
+
+
 def normalize_text(text: str, language: Optional[str] = None) -> str:
     """Pure, idempotent normalization pass (no pref gate — see
     :func:`normalize_for_tts` for the gated entry point pipelines call)."""
     if not text:
         return text or ""
-    out = _safety_filters(text)
+    # Before the filters: they delete some of these and fold others to a space,
+    # which joins a heading's number to the next line.
+    out = _safety_filters(_LINE_BREAK_RE.sub("\n", text))
     out = _strip_markdown_emphasis(out)
     # Runs outside the num2words gate: ko/ja/zh keep their digits but still
     # need the tilde spoken.

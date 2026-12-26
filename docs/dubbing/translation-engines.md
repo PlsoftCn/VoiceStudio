@@ -114,6 +114,11 @@ translation is produced:
   slot (never overruns it). This keeps the video timing intact and avoids the
   stressed audio time-stretch you get when a translation is too long for its
   slot. Fit is per-language pronunciation-speed aware.
+  Once a voice has spoken at least three lines of this dub in that language,
+  its measured speed on the current engine and model decides the reading time. Lip sync
+  renders, lines with a changed speed and lines in the source speaker's own
+  voice do not count, because they do not show the normal pace of that voice. Until
+  then, and for other voices, an average for the language is used.
 
 Cinematic and Autofit **require an LLM** (below). If none is configured, they
 fall back to Fast with a notice.
@@ -269,6 +274,13 @@ panels instead so neither editor becomes unusably small.
   from-source checkout.
 - **Installed it but still "needs install"** — restart the backend so Python
   picks up the newly-installed module.
+- **Argos without internet** — installing a language pack also fetches the small
+  sentence splitter it needs, from GitHub and Hugging Face. After that, Argos
+  translates from files on your computer and contacts nothing. If the splitter
+  could not be fetched, VoiceStudio tries again when you translate (at most every five
+  minutes), waits 20 seconds at most, and otherwise splits the text by its own rules. It always
+  uses its own rules for text in Azerbaijani, Bengali, Esperanto, Malay, Swahili
+  and Tagalog, which that splitter does not know.
 - **"Offline translation with 'argos' is unavailable: its CTranslate2 backend failed to start"** — Argos
   runs on CTranslate2, and older CTranslate2 builds (4.4.0 and below) ask the
   Linux kernel for an executable stack, which hardened kernels refuse.

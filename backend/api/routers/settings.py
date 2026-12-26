@@ -900,35 +900,6 @@ def _scrub_llm_detail(e: Exception, api_key: str | None) -> str:
     return scrub_text(detail)
 
 
-def _classify_llm_error(e: Exception) -> str:
-    """Map a provider-call failure to an actionable kind the UI can localize.
-
-    Kinds: auth (bad/missing key), not_found (model or endpoint path),
-    rate_limit, network (DNS/conn/timeout), error (everything else).
-    Status codes win when the OpenAI SDK provides one; exception-family
-    names catch the non-HTTP failures (DNS, refused, TLS, timeout).
-    """
-    from urllib.error import HTTPError
-    status = e.code if isinstance(e, HTTPError) else getattr(e, "status_code", None)
-    if status in (401, 403):
-        return "auth"
-    if status == 404:
-        return "not_found"
-    if status == 429:
-        return "rate_limit"
-    name = type(e).__name__
-    if name in ("APIConnectionError", "APITimeoutError", "ConnectError", "URLError",
-                "ConnectTimeout", "TimeoutError"):
-        return "network"
-    if name == "AuthenticationError":
-        return "auth"
-    if name == "NotFoundError":
-        return "not_found"
-    if name == "RateLimitError":
-        return "rate_limit"
-    return "error"
-
-
 @router.post("/llm-providers/{provider_id}/test")
 def test_llm_provider(provider_id: str):
     """One cheap round-trip against a provider to prove the key/URL work.
@@ -977,8 +948,8 @@ def test_llm_provider(provider_id: str):
             "latency_ms": int((_time.monotonic() - t0) * 1000),
         }
     except Exception as e:  # noqa: BLE001 — classify without exposing diagnostics
-        kind = _classify_llm_error(e)
-        from core.public_errors import provider_failure
+        from core.public_errors import provider_failure, provider_failure_kind
+        kind = provider_failure_kind(e)
         failure = provider_failure(kind)
         # A successful local catalog probe proves the cached model is stale.
         # Invalidate it, but never include catalog or exception text in the
@@ -1006,7 +977,9 @@ def _local_models(base_url: str, api_key: str):
     """
     try:
         from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+        from services.local_http import direct_client_kwargs
+        client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0,
+                        **direct_client_kwargs(base_url))
         return sorted(m.id for m in client.models.list(timeout=5))
     except Exception:  # noqa: BLE001
         return None
@@ -1035,18 +1008,20 @@ def list_llm_provider_models(provider_id: str):
         return {"ok": False, "kind": "config", "models": []}
     try:
         from openai import OpenAI
+        from services.local_http import direct_client_kwargs
         # max_retries=0: interactive probe — fail fast, don't burn ~34s on the
         # SDK's default retry ladder when the key/URL is wrong (matches /test).
-        client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+        client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0,
+                        **direct_client_kwargs(base_url))
         ids = sorted(m.id for m in client.models.list(timeout=10))
         # Cap so a huge catalog can't bloat the datalist; flag the cap so the UI
         # can say "first 200 shown" rather than implying it's the full list.
         return {"ok": True, "models": ids[:200], "truncated": len(ids) > 200}
     except Exception as e:  # noqa: BLE001
-        from core.public_errors import provider_failure
+        from core.public_errors import provider_failure, provider_failure_kind
         return {
             "ok": False,
-            **provider_failure(_classify_llm_error(e)),
+            **provider_failure(provider_failure_kind(e)),
             "models": [],
         }
 

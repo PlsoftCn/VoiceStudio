@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useLanguageName } from '@/lib/use-language-name';
 import { Link } from '@tanstack/react-router';
-import { LanguagesIcon, RotateCcwIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
+import { LanguagesIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
 import { PipelineFailure } from '@/components/pipeline-failure';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,7 +14,6 @@ import {
 } from '@/components/ui/select';
 import { LanguagePicker } from '@/features/clone/language-picker';
 import type { TranslationEngine } from '@/features/settings/translation-settings';
-import { describeError } from '@/lib/api/client';
 import {
   LANGUAGE_VARIANTS,
   hasVariantChoices,
@@ -23,6 +23,7 @@ import {
 } from '@/lib/language-variants';
 import { TRANSLATION_TARGET_LABELS, translationTargetCode } from '@/lib/translation-targets';
 import { dialectLabel, dialectMatchesLang, dialectOptionsFor } from '@shared/api/dialects';
+import { DubArgosFailure } from './dub-argos-failure';
 import { DubFieldRow } from './dub-section';
 import { DubInspectorSection } from './dub-inspector';
 import { DubInfoTip } from './dub-info-tip';
@@ -71,6 +72,7 @@ export function DubTranslationPanel({
   argos,
 }: DubTranslationPanelProps) {
   const { t, i18n } = useTranslation();
+  const languageName = useLanguageName();
   const target = session.target;
   const code = translationTargetCode(target);
   const extra = (session.multiTargets || []).filter((item) => item.code !== code);
@@ -126,11 +128,11 @@ export function DubTranslationPanel({
                 key={item.code}
                 className="inline-flex h-7 max-w-full items-center gap-1 rounded-full bg-primary/10 pl-2.5 pr-0.5 text-xs font-medium text-primary"
               >
-                <span className="truncate">{item.lang}</span>
+                <span className="truncate">{languageName(item.lang)}</span>
                 <button
                   type="button"
                   disabled={locked}
-                  aria-label={`${t('common.delete')} ${item.lang}`}
+                  aria-label={`${t('common.delete')} ${languageName(item.lang)}`}
                   className="flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-primary/15 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                   onClick={() =>
                     setDubMultiTargets(extra.filter((other) => other.code !== item.code))
@@ -261,15 +263,11 @@ export function DubTranslationPanel({
           </div>
         )}
         {provider?.id === 'argos' && Boolean(argos.error) && (
-          <PipelineFailure
-            className="text-xs"
-            fallback={describeError(argos.error)}
-            action={
-              <Button size="xs" variant="ghost" onClick={argos.retry}>
-                <RotateCcwIcon />
-                {t('backend.retry')}
-              </Button>
-            }
+          <DubArgosFailure
+            error={argos.error}
+            locked={locked}
+            quality={session.quality}
+            retry={argos.retry}
           />
         )}
         {provider?.id === 'argos' && argos.missing.length > 0 && !argos.installing && (

@@ -528,6 +528,12 @@ def _backend_budget_s(kind: str, text: str = "", *, duration_s: float | None = N
         # so time spent queued in the pool already counts against it.
         from core.asr_budget import transcribe_budget_s
         return transcribe_budget_s(duration_s)
+    if kind == "music":
+        # The music route waits up to GPU_QUEUE_TIMEOUT_S for a worker, then
+        # gives the render 900 s + 15 s per requested second (music.py).
+        seconds = max(1.0, min(600.0, float(duration_s if duration_s is not None else 30)))
+        queue = _env_seconds("OMNIVOICE_GPU_QUEUE_TIMEOUT_S", 1800.0)
+        return queue + 900.0 + 15.0 * seconds
     if kind == "generate":
         base = max(
             _env_seconds("OMNIVOICE_GENERATE_TIMEOUT_S", 300.0),
@@ -825,6 +831,45 @@ def _http_backend_headers(request, base_url: str) -> dict[str, str]:
     return result
 
 
+# What an agent needs to choose an engine or explain a failed call. The full
+# inventory (disk use, runtime evidence, every language name) is about 86 KB,
+# all of it paid for in the agent's context.
+_ENGINE_FIELDS = (
+    "id", "display_name", "reason", "hint", "last_error",
+    "license_required", "license_accepted", "effective_device", "routing_reason",
+    "supports_cloning", "supports_voice_design", "supports_emotion",
+    "supports_voice_conversion", "max_ref_seconds", "preset_voices", "default_voice",
+)
+
+
+def _engine_inventory(data):
+    """The backend's ``/engines`` answer, reduced to ``_ENGINE_FIELDS``."""
+    def _row(engine: dict) -> dict:
+        row = {key: engine[key] for key in _ENGINE_FIELDS
+               if engine.get(key) not in (None, "", [], False)}
+        row["available"] = bool(engine.get("available"))
+        if engine.get("license_required") and not engine.get("license_accepted"):
+            row["license_accepted"] = False
+        tags = (engine.get("expression_caps") or {}).get("tags")
+        if tags:
+            row["expression_tags"] = tags
+        capabilities = engine.get("capabilities") or {}
+        if capabilities.get("modes"):
+            row["modes"] = capabilities["modes"]
+        codes = capabilities.get("language_codes") or []
+        if codes:
+            row["languages"] = codes if len(codes) <= 40 else f"{len(codes)} languages"
+        return row
+
+    if not isinstance(data, dict):
+        return data
+    return {
+        kind: {**group, "backends": [_row(engine) for engine in group["backends"]]}
+        if isinstance(group, dict) and isinstance(group.get("backends"), list) else group
+        for kind, group in data.items()
+    }
+
+
 def create_mcp_server(app=None):
     """Build and return the FastMCP server instance.
 
@@ -839,9 +884,11 @@ def create_mcp_server(app=None):
         "VoiceStudio",
         instructions=(
             "AI-agent interface for VoiceStudio, a fully local voice studio: "
-            "voice cloning, voice design, speech synthesis, transcription and "
-            "video dubbing in 646 languages. Typical flow: list_voices (or "
-            "clone_voice / design_voice) -> generate_speech with a profile_id. "
+            "voice cloning, voice design, speech synthesis, transcription, "
+            "video dubbing and local music generation in 646 languages. "
+            "Typical flows: list_voices (or clone_voice / design_voice) -> "
+            "generate_speech with a profile_id; generate_music makes a stereo "
+            "song or instrumental from a description and optional lyrics. "
             "Long work (dubbing) returns a job id: poll get_job_status, never "
             "block. File arguments (*_path) are read only from the directory "
             "named by OMNIVOICE_MCP_BASE_PATH. Everything runs on the user's "
@@ -849,6 +896,13 @@ def create_mcp_server(app=None):
         ),
     )
     from mcp.types import ToolAnnotations
+
+    from core.version import APP_VERSION
+
+    # Without this, clients are told the MCP library's version.
+    lowlevel = getattr(mcp, "_mcp_server", None)  # private: a label must never stop the server
+    if lowlevel is not None:
+        lowlevel.version = APP_VERSION
 
     # Every tool talks only to the local VoiceStudio backend (openWorld false).
     read_only = ToolAnnotations(
@@ -890,9 +944,25 @@ def create_mcp_server(app=None):
     def _api_base() -> str:
         # Follows the backend's real bind host/port (OMNIVOICE_PORT), not a
         # hard-coded 3900 — Electron moves the port via OMNIVOICE_PORT only.
-        # Also the public base of the `audio_url` returned in files mode.
         from services.network_share import backend_self_url
         return backend_self_url()
+
+    def _public_base() -> str:
+        """The address ``audio_url`` is built on: the one the caller used.
+
+        An agent on another computer cannot open this machine's loopback
+        address. An explicit OMNIVOICE_API_URL still wins, and a server that is
+        not mounted on the backend does not serve ``/audio`` itself.
+        """
+        if app is not None and not os.environ.get("OMNIVOICE_API_URL", "").strip():
+            request = _current_http_request(mcp)
+            if request is not None and request is not _UNAVAILABLE_CALLER:
+                from core.csrf import effective_scheme
+
+                # The mount adds its own /mcp to the path the app is served under.
+                prefix = str(request.scope.get("root_path") or "").rstrip("/").removesuffix("/mcp")
+                return f"{effective_scheme(request)}://{request.url.netloc}{prefix}"
+        return _api_base()
 
     def _client(timeout: float) -> "httpx.AsyncClient":
         import httpx
@@ -954,9 +1024,9 @@ def create_mcp_server(app=None):
             _raise_for_backend_status(r)
             return r
 
-    async def _submit_json(path: str, body: dict):
-        timeout = _post_timeout_s()
-        async with _client(timeout) as client:
+    async def _submit_json(path: str, body: dict, *, timeout: float | None = None):
+        wait = _post_timeout_s() if timeout is None else timeout
+        async with _client(wait) as client:
             response = await client.post(path, json=body)
             _raise_for_backend_status(response)
             decoded = response.json()
@@ -1078,8 +1148,114 @@ def create_mcp_server(app=None):
                     await _raise_for_streamed_status(encoded)
 
         return json.dumps(await _speech_result(
-            audio_id, gen_time, duration, r.content, _api_base(), format
+            audio_id, gen_time, duration, r.content, _public_base(), format
         ))
+
+    @mcp.tool(title="Generate music", annotations=creates)
+    async def generate_music(
+        prompt: str,
+        lyrics: str = "",
+        duration: int = 30,
+        seed: int | None = None,
+        score: bool = False,
+        direction: dict[str, str | int] | None = None,
+    ) -> str:
+        """Generate a complete stereo song locally with ACE Music v1 Flash.
+
+        Requires ACE Music v1 Flash installed and its model terms accepted in
+        the app's Music workspace. The call waits for the render; a song can
+        take minutes on a small GPU.
+
+        Args:
+            prompt: Description of the music (genre, mood, instruments, tempo).
+            lyrics: Optional sung words; leave blank for an instrumental.
+                Section tags such as ``[Verse]`` and ``[Chorus]`` are allowed.
+            duration: Requested length in seconds, 1–600 (default 30).
+            seed: Optional non-negative seed for a repeatable take; omit for a
+                new variation. The used seed is returned.
+            score: Ask the model to plan an ABC musical score before rendering.
+            direction: Optional extra direction. Supported keys: genre, mood,
+                instruments, bpm, key, language, gender, age, vocal range,
+                personality, voice style, accent.
+
+        Returns:
+            JSON with id, audio_id, seed, audio_duration_s, format and the WAV
+            shaped by OMNIVOICE_MCP_OUTPUT_MODE: wav_base64 inline
+            ('resources', the default), audio_url plus an optional file under
+            OMNIVOICE_MCP_BASE_PATH ('files'), or both ('both'). Prefer
+            'files' for LLM agents.
+        """
+        from urllib.parse import urlsplit
+
+        prompt = (prompt or "").strip()
+        if not prompt:
+            raise ValueError("prompt cannot be blank")
+        try:
+            duration = int(duration)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("duration must be a whole number of seconds") from exc
+        if not 1 <= duration <= 600:
+            raise ValueError("duration must be between 1 and 600 seconds")
+        if seed is not None:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("seed must be a non-negative integer") from exc
+            if not 0 <= seed <= 2**32 - 1:
+                raise ValueError("seed must be between 0 and 4294967295")
+
+        body: dict = {
+            "prompt": prompt,
+            "lyrics": lyrics or "",
+            "duration": duration,
+            "score": bool(score),
+        }
+        if seed is not None:
+            body["seed"] = seed
+        if direction:
+            notes = {
+                str(key): str(value).strip()
+                for key, value in direction.items()
+                if str(value).strip()
+            }
+            if notes:
+                body["direction"] = notes
+
+        result = await _submit_json(
+            "/api/music/generate", body,
+            timeout=_post_timeout_s("music", duration_s=duration),
+        )
+        audio_url = str(result.get("audio_url") or "")
+        route = urlsplit(audio_url).path
+        filename = route.rsplit("/", 1)[-1]
+        audio_id = filename[:-4] if filename.endswith(".wav") else ""
+        if not route.startswith("/audio/") or route.count("/") != 2 or not _SAFE_AUDIO_ID.fullmatch(audio_id):
+            raise RuntimeError("VoiceStudio backend returned an invalid music audio URL")
+        async with _client(300) as client:
+            audio_response = await client.get(route)
+            _raise_for_backend_status(audio_response)
+            raw = audio_response.content
+        if not raw:
+            raise RuntimeError("VoiceStudio backend returned empty music audio")
+
+        mode = _output_mode()
+        out = {
+            "id": result.get("id", audio_id),
+            "audio_id": audio_id,
+            "seed": result.get("seed"),
+            "audio_duration_s": result.get("duration_s"),
+            "format": "wav",
+            "output_mode": mode,
+        }
+        if mode in ("files", "both"):
+            out["audio_url"] = f"{_public_base().rstrip('/')}{route}"
+            if _base_path() is not None:
+                out["output_path"] = await _write_output(audio_id, raw, "wav")
+            else:
+                out["note"] = "set OMNIVOICE_MCP_BASE_PATH to also receive the audio as a file"
+        if mode in ("resources", "both"):
+            out["wav_base64"] = base64.b64encode(raw).decode("ascii")
+        return json.dumps(out)
 
     @mcp.tool(title="List voices", annotations=read_only)
     async def list_voices() -> str:
@@ -1383,11 +1559,12 @@ def create_mcp_server(app=None):
         """List the TTS, ASR and LLM engines with install/availability state.
 
         Use it to see which engines are installed and which one is active
-        before blaming a failed generation on the model. Read-only; installing
-        or switching engines is done in the VoiceStudio app.
+        before blaming a failed generation on the model. A capability that is
+        not listed for an engine is not supported. Read-only; installing or
+        switching engines is done in the VoiceStudio app.
         """
         data, err = await _read_json("/engines")
-        return err or json.dumps(_scrubbed(data))
+        return err or json.dumps(_scrubbed(_engine_inventory(data)))
 
     @mcp.tool(title="Search voice gallery", annotations=read_only)
     async def search_gallery_voices(
@@ -1618,7 +1795,7 @@ def create_mcp_server(app=None):
     @mcp.resource("engines://installed", mime_type="application/json")
     async def engines_resource() -> str:
         """TTS / ASR / LLM engine inventory (same data as list_engines)."""
-        return json.dumps(_scrubbed(await _api_get("/engines")))
+        return json.dumps(_scrubbed(_engine_inventory(await _api_get("/engines"))))
 
     @mcp.resource("projects://recent", mime_type="application/json")
     async def projects_resource() -> str:

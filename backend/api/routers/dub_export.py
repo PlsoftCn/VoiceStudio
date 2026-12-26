@@ -331,27 +331,30 @@ async def stream_task(task_id: str, after_seq: int = 0):
         )
 
     async def _reader():
-        # 1) Replay any persisted events after the client's last-seen seq.
-        try:
-            persisted = job_store.events_since(task_id, after_seq=after_seq)
-        except Exception:
-            persisted = []
-        for evt in persisted:
-            yield evt["payload"]
-
-        # 2) If the job has finished (whether in-memory or persisted-only), done.
-        if not live:
-            closing = closing_event(job_row)
-            if closing is not None:
-                yield closing
-            return
-        if live["status"] in ("done", "failed", "cancelled"):
-            return
-
-        # 3) Attach to the in-memory listener for live updates.
+        # Listen before reading the history: an event sent while the history is
+        # being replayed, the final one included, would otherwise reach nobody.
+        # Nothing yields to the event loop between the two, so none comes twice.
         q = asyncio.Queue()
-        await task_manager.add_listener(task_id, q)
+        ended = not live or live["status"] in ("done", "failed", "cancelled")
+        if not ended:
+            await task_manager.add_listener(task_id, q)
         try:
+            # 1) Replay any persisted events after the client's last-seen seq.
+            try:
+                persisted = job_store.events_since(task_id, after_seq=after_seq)
+            except Exception:
+                persisted = []
+            for evt in persisted:
+                yield evt["payload"]
+
+            # 2) If the job has finished (whether in-memory or persisted-only), done.
+            if ended:
+                closing = None if live else closing_event(job_row)
+                if closing is not None:
+                    yield closing
+                return
+
+            # 3) Live updates, from the moment the history was read.
             while True:
                 try:
                     evt = await asyncio.wait_for(q.get(), timeout=TASK_STREAM_KEEPALIVE_S)
@@ -363,7 +366,8 @@ async def stream_task(task_id: str, after_seq: int = 0):
                     break
                 yield evt
         finally:
-            await task_manager.remove_listener(task_id, q)
+            if not ended:
+                await task_manager.remove_listener(task_id, q)
 
     return StreamingResponse(
         _reader(), media_type="text/event-stream",
@@ -462,7 +466,7 @@ async def dub_list_tracks(job_id: str, playback: Annotated[bool, Query(include_i
             voices = job.get("cast_sources")
             if voices is None:
                 voices = build_cast_sources(
-                    job.get("segments", []), job.get("speaker_clones"), job.get("segment_clones"),
+                    (job.get("segments") or []), job.get("speaker_clones"), job.get("segment_clones"),
                 )
             payload = {"tracks": published}
             if voices:
@@ -534,7 +538,7 @@ def _segments_for_lang(job: dict, lang: "str | None") -> list:
     Segment keys are the stable id (str) with the list index (str) as the
     legacy fallback, mirroring how the map is written.
     """
-    segments = job.get("segments", [])
+    segments = (job.get("segments") or [])
     if not lang:
         return segments
     i18n = job.get("segments_i18n")
@@ -2463,7 +2467,7 @@ def _fitted_cue_times(job: dict, lang: str | None, segments: list[dict] | None =
     if not entry:
         return None
     from services.fitted_subtitles import fitted_cues
-    return fitted_cues(job.get("segments", []) if segments is None else segments, entry["plan"])
+    return fitted_cues((job.get("segments") or []) if segments is None else segments, entry["plan"])
 
 
 @router.get("/dub/txt/{job_id}", response_class=PlainTextResponse)
