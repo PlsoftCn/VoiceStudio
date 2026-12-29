@@ -1091,24 +1091,10 @@ def system_notifications():
     """
     notes = []
 
-    # 1. Missing HF_TOKEN (env var OR canonical ~/.cache/huggingface/token)
-    if not _has_hf_token():
-        notes.append({
-            "id": "hf-token-missing",
-            "level": "warn",
-            "title": "HuggingFace token not set",
-            "message": (
-                "Downloads may be rate-limited and speaker diarization "
-                "won't work without a HuggingFace token."
-            ),
-            "action": {
-                "label": "Set token",
-                "type": "navigate",
-                "target": "settings",
-            },
-        })
+    # A missing Hugging Face token is not listed: the app works without one, and
+    # what does need it (pyannote speakers, gated models) says so when used.
 
-    # 1b. GPU compute capability unsupported by this torch build (#284) —
+    # 1. GPU compute capability unsupported by this torch build (#284) —
     # the model "runs" but emits pure noise, the worst silent failure mode
     # (RTX 50-series Blackwell sm_120 on pre-cu128 wheels). The loader logs
     # this, but a log line never reached the affected users — surface it in
@@ -1485,6 +1471,11 @@ async def set_env_var(body: dict):
             except Exception:
                 raise HTTPException(status_code=500, detail="Could not clear local Hugging Face token files") from None
 
+    if key.lower().endswith("_proxy"):
+        from services import hub_proxy
+
+        hub_proxy.user_choice_changed()
+
     # HF_TOKEN persistence is handled above via persist_hub_token()/
     # clear_hf_cli_tokens() — it never touches prefs.json. Everything else in
     # the persistent set is stored after the process environment is updated.
@@ -1525,6 +1516,10 @@ async def _do_clean_audio(audio, tmp_dir, clean_id):
     raw_path = os.path.join(tmp_dir, "raw.wav")
     with open(raw_path, "wb") as f:
         await copy_upload(audio, f)
+
+    # Every step below falls back to the recording itself, so it has to be one.
+    from api.routers.profiles import _require_new_voice_audio
+    await _require_new_voice_audio(raw_path)
 
     converted_path = os.path.join(tmp_dir, "converted.wav")
     ffmpeg = find_ffmpeg()

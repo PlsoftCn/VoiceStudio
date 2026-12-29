@@ -124,9 +124,11 @@ it('lists each engine once with install and select on the same row, active first
   expect(within(omnivoice).queryByRole('button', { name: 'modelSettings.selected' })).toBeNull();
   expect(screen.getAllByText('modelSettings.selected')).toHaveLength(1);
   fireEvent.click(within(omnivoice).getByRole('button', { name: 'modelMaintenance.download' }));
-  expect(mock.api).toHaveBeenCalledWith(
-    '/models/install',
-    expect.objectContaining({ body: JSON.stringify({ repo_id: 'k2-fsa/OmniVoice' }) }),
+  await waitFor(() =>
+    expect(mock.api).toHaveBeenCalledWith(
+      '/models/install',
+      expect.objectContaining({ body: JSON.stringify({ repo_id: 'k2-fsa/OmniVoice' }) }),
+    ),
   );
   // The unavailable engine keeps its reason on the row.
   expect(screen.getByText('Needs CUDA')).toBeInTheDocument();
@@ -242,11 +244,6 @@ const nemoInstallHint =
 
 it.each([
   ['nemo-parakeet', 'Parakeet TDT (NVIDIA NeMo)', nemoInstallHint],
-  [
-    'moonshine',
-    'Moonshine',
-    'uv pip install moonshine-onnx  (or moonshine-voice; edge/CPU-optimized ASR)',
-  ],
   ['funasr', 'FunASR', 'pip install funasr  (SenseVoiceSmall + FSMN-VAD; CUDA or CPU)'],
 ])(
   'shows owned setup guidance for unavailable ASR %s without inventing an installer',
@@ -297,9 +294,8 @@ it.each([
       expect(screen.getByText(/NeMo cannot safely be installed/)).toBeInTheDocument();
       expect(screen.getByText(/Do not install nemo_toolkit here/)).toBeInTheDocument();
     } else {
-      const command = id === 'moonshine' ? 'uv pip install moonshine-onnx' : 'pip install funasr';
       expect(
-        screen.getByText(`Run ${command} in the backend's Python environment.`),
+        screen.getByText("Run pip install funasr in the backend's Python environment."),
       ).toBeInTheDocument();
     }
     expect(screen.getAllByRole('button', { name: 'modelMaintenance.download' })).toHaveLength(2);
@@ -418,7 +414,7 @@ it.each(
     const toggle = await screen.findByRole('button', { name: engine.display_name });
     if (toggle.getAttribute('aria-expanded') === 'false') fireEvent.click(toggle);
     const expected = i18n.t(`engines.${key}`, {
-      command: engine.id === 'moonshine' ? 'uv pip install moonshine-onnx' : 'pip install funasr',
+      command: 'pip install funasr',
       nemoRequirement: 'transformers>=4.57,<4.58',
       appRequirement: 'transformers>=5.3',
     });

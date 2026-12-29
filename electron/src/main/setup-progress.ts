@@ -27,8 +27,8 @@ export interface SetupProgress {
  */
 export const DOWNLOAD_STALL_MS = 45_000;
 /**
- * A download with no new bytes this long is stopped and retried: uv's own
- * timeout (900 s) would leave setup frozen for a quarter of an hour (#3950).
+ * No new bytes from any download for this long: uv is stopped and started
+ * again. uv first retries a single silent connection itself (#3950).
  */
 export const DOWNLOAD_ABORT_MS = 120_000;
 
@@ -79,6 +79,8 @@ export function normalizePackageName(name: string): string {
 /** Unpacked size of the large torch wheels relative to their download size. */
 const WHEEL_EXPANSION = 1.75;
 const MAX_ESTIMATED_SHARE = 0.99;
+/** The interpreter's own download, as uv names it (`cpython-3.11…`). */
+const PYTHON_RUNTIME = /^cpython-\d/;
 
 /** Converts uv's human output into stable, renderer-safe progress data. */
 export class SetupProgressTracker {
@@ -90,6 +92,8 @@ export class SetupProgressTracker {
   private readonly samples: Array<{ at: number; bytes: number }> = [];
   private progress: SetupProgress = { completedDownloads: 0 };
   private hosts = new Map<string, string>();
+  /** Where the shell's own download of a package comes from, while it runs. */
+  private transferHosts = new Map<string, string>();
   /** Last time any download made progress: an announcement, a completion, or in-flight bytes. */
   private advancedAt: number | undefined;
   private inFlightBytes = 0;
@@ -98,6 +102,7 @@ export class SetupProgressTracker {
 
   reset(): void {
     this.planned.clear();
+    this.transferHosts.clear();
     this.labels.clear();
     this.received.clear();
     this.completed.clear();
@@ -110,6 +115,8 @@ export class SetupProgressTracker {
 
   /** Package (any spelling) to the host its locked wheel downloads from. */
   setDownloadHosts(hosts: ReadonlyMap<string, string>): void {
+    // A new plan; a download still running names its own server again at once.
+    this.transferHosts.clear();
     this.hosts = new Map([...hosts].map(([name, host]) => [normalizePackageName(name), host]));
   }
 
@@ -200,10 +207,18 @@ export class SetupProgressTracker {
    * wheel prefetch, #3411). `total <= 0` withdraws the package: its download
    * failed over to uv, which announces it again.
    */
-  observeTransfer(name: string, received: number, total: number, now = Date.now()): SetupProgress {
+  observeTransfer(
+    name: string,
+    received: number,
+    total: number,
+    now = Date.now(),
+    host?: string,
+  ): SetupProgress {
     const key = normalizePackageName(name);
+    if (host) this.transferHosts.set(key, host);
     this.progress.activityUpdatedAt = now;
     if (total <= 0) {
+      this.transferHosts.delete(key);
       this.planned.delete(key);
       this.received.delete(key);
       this.completed.delete(key);
@@ -275,7 +290,10 @@ export class SetupProgressTracker {
       .sort((left, right) => right[1] - left[1]);
     if (pending[0]) this.progress.activePackage = this.labels.get(pending[0][0]) ?? pending[0][0];
     else delete this.progress.activePackage;
-    if (this.planned.size > 0) this.progress.downloadsComplete = pending.length === 0;
+    // Python arrives before every package, so on its own it completes nothing.
+    const packages = [...this.planned.keys()].some((name) => !PYTHON_RUNTIME.test(name));
+    if (pending.length > 0) this.progress.downloadsComplete = false;
+    else if (packages) this.progress.downloadsComplete = true;
     else delete this.progress.downloadsComplete;
   }
 
@@ -294,9 +312,8 @@ export class SetupProgressTracker {
       delete snapshot.bytesPerSecond;
       delete snapshot.etaSeconds;
     }
-    const host = snapshot.activePackage
-      ? this.hosts.get(normalizePackageName(snapshot.activePackage))
-      : undefined;
+    const active = snapshot.activePackage && normalizePackageName(snapshot.activePackage);
+    const host = active ? (this.transferHosts.get(active) ?? this.hosts.get(active)) : undefined;
     if (host) snapshot.downloadHost = host;
     const pending = this.planned.size > 0 && snapshot.downloadsComplete === false;
     const idleMs = this.advancedAt === undefined ? 0 : now - this.advancedAt;

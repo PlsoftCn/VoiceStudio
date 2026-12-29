@@ -504,6 +504,18 @@ def install_audiocpp_runtime():
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post(
+    "/engines/audiocpp/runtime/install/cancel",
+    dependencies=[Depends(require_admin), Depends(require_desktop)],
+)
+def cancel_audiocpp_runtime_install():
+    """Stop a running install. Returns ``{status: "cancelling"|"not_running"}``;
+    the status route shows ``cancelled`` once it has stopped."""
+    from services import audiocpp_runtime_install
+
+    return audiocpp_runtime_install.cancel_install()
+
+
 # ── OmniVoice GGUF quant picker + weight prefetch ──────────────────────────
 #
 # The engine sizes its quant on the verified native GPU (Vulkan) and fetches
@@ -694,6 +706,23 @@ def install_sidecar_engine(engine_id: str):
         )
 
 
+@router.post(
+    "/engines/sidecar/{engine_id}/install/cancel",
+    dependencies=[Depends(require_admin), Depends(require_desktop)],
+)
+def cancel_sidecar_install(engine_id: str):
+    """Stop a running install. Returns ``{status: "cancelling"|"not_running"}``;
+    the status route shows ``cancelled`` once it has stopped. Finished
+    downloads are kept for the next install."""
+    from services import sidecar_install
+    try:
+        return sidecar_install.cancel_install(engine_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail=f"No one-click installer for engine {engine_id!r}.",
+        )
+
+
 @router.get(
     "/engines/sidecar/{engine_id}/install/status",
     dependencies=[Depends(require_admin)],
@@ -702,7 +731,7 @@ def sidecar_install_status(engine_id: str, request: Request = None):
     """Step-by-step status of the sidecar install job (poll while running).
 
     Shape: ``{engine_id, installed, repair_available, managed, install_dir, job}`` where job is
-    null before the first run, else ``{state, steps[], log[], error,
+    null before the first run, else ``{state, cancelling, steps[], log[], error,
     remediation, weights_progress, started_at, finished_at}``.
     """
     from services import sidecar_install
@@ -1191,7 +1220,7 @@ def select_engine(req: SelectEngineRequest):
     if req.family == "asr" and req.model_id is not None:
         if req.backend_id not in {"faster-whisper", "faster-whisper-isolated"}:
             raise HTTPException(400, "This ASR engine does not accept a CTranslate2 model")
-        from api.routers.setup.models import KNOWN_MODELS, is_cached
+        from api.routers.setup.models import KNOWN_MODELS, is_installed
 
         model = next((item for item in KNOWN_MODELS if item["repo_id"] == req.model_id), None)
         compatible = req.model_id.startswith("Systran/faster-") or req.model_id == (
@@ -1199,13 +1228,17 @@ def select_engine(req: SelectEngineRequest):
         )
         if model is None or str(model.get("role", "")).lower() != "asr" or not compatible:
             raise HTTPException(400, "This model is not compatible with Faster-Whisper")
-        if not is_cached(req.model_id):
+        if not is_installed(model):
             raise HTTPException(409, "Install this ASR model before selecting it")
         try:
             asr_backend.select_faster_whisper_model(req.model_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
     prefs.set_(pref_key, req.backend_id)
+    if req.family == "tts":
+        from services.performance_profiles import note_tts_selection
+
+        note_tts_selection(req.backend_id)
     return {
         "family": req.family,
         # runner-agnostic on purpose: engine list display; generation routes map it with effective_engine_id().

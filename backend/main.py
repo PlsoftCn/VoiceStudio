@@ -722,6 +722,12 @@ def _phase_a_build_inner() -> None:
         restore_env(_load_all_prefs(), read_secret=read_secret, write_secret=write_secret)
     except Exception:
         pass
+    # The remembered Hugging Face pick may have needed the computer's proxy. Not
+    # earlier: this imports huggingface_hub, which fixes the cache folder, timeouts
+    # and trusted certificates set above, and a proxy saved in Settings wins.
+    from services.endpoint_race import restore_proxy
+
+    restore_proxy()
     # MIOpen's default find mode runs an exhaustive algorithm search the first
     # time it sees each convolution *shape*, and shape-varying vocoders pay it
     # again on nearly every call — ~18 s per new BigVGAN input shape on an
@@ -1203,10 +1209,11 @@ async def _phase_b(app: FastAPI) -> None:
     """The old lifespan startup body: DB init + background services. Handles
     land on app.state so the shutdown block (which may run after a startup
     that never finished) reads them with getattr(..., None) guards."""
-    from core.db import init_db
+    from core.db import hold_open, init_db
 
     _startup_progress.begin_step("db_migrate")
     init_db()
+    hold_open()
     # Network sharing is loopback-only by default; seed the (disabled) state
     # so the middleware and /system/network/state always have something to read.
     app.state.network_share = network_share.get_state()
@@ -1238,6 +1245,13 @@ async def _phase_b(app: FastAPI) -> None:
             logger.info("Startup: removed %d leftover temporary voice file(s).", leftovers)
     except Exception:
         logger.exception("Startup temporary-voice sweep failed (non-fatal).")
+    try:
+        from services.temp_voice_copies import sweep_unfinished_settings
+
+        if leftovers := sweep_unfinished_settings():
+            logger.info("Startup: removed %d unfinished settings file(s).", leftovers)
+    except Exception:
+        logger.exception("Startup unfinished-settings sweep failed (non-fatal).")
     # #2279: note the voices root in the longform cache before anything can
     # move the data dir, so legacy-keyed chapters stay findable after a move.
     from services.longform_render import record_startup_voices_root
@@ -1684,7 +1698,11 @@ async def _application_lifespan(app: FastAPI):
     # OS thread running, so a short bound would print "done" while that thread
     # is still alive. Threads can't be killed, so no finite bound removes this;
     # 20 s just narrows the window.
+    # Not imported here: an app that quits early may never have loaded it.
+    downloads = sys.modules.get("api.routers.setup.download")
+    warm_ups = getattr(downloads, "_warm_ups", ())
     await _cancel_and_await_tasks(
+        *warm_ups,
         getattr(app.state, "idle_task", None),
         getattr(app.state, "worker_task", None),
         getattr(app.state, "profile_reconcile_task", None),
@@ -1773,6 +1791,9 @@ async def lifespan(app: FastAPI):
                     from core import diagnostic_reports
                     diagnostic_reports.capture("backend_crash", stage="startup", error=error, reason="launch_failed")
                 raise
+            finally:
+                from core.db import release_open
+                release_open()
 
 
 app = FastAPI(

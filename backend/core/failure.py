@@ -348,6 +348,13 @@ _HF_CONNECTIVITY_SIGNATURES = (
     "timed out",
     "an error happened while trying to locate the file on the hub",  # LocalEntryNotFoundError
     "we cannot find the requested files",                            # LocalEntryNotFoundError
+    "trying to locate the files on the hub",                         # the same, for a snapshot
+    "network is unreachable",
+    "no route to host",
+    # Windows says it in its own words and in the user's language; the number stays:
+    # network/host unreachable, aborted, reset, timed out, refused, name lookup.
+    "winerror 10051", "winerror 10053", "winerror 10054", "winerror 10060",
+    "winerror 10061", "winerror 10065", "winerror 11001", "winerror 11002", "winerror 11004",
     # #1224: a TRUNCATED download — the server closed mid-body, so the client
     # got fewer bytes than Content-Length promised. httpx words it "peer closed
     # connection without sending complete message body"; urllib3/http.client
@@ -383,6 +390,7 @@ _DISK_FULL_SIGNATURES = (
     # Linux says "Disk quota exceeded"; macOS says "Disc quota exceeded".
     "disk quota exceeded", "disc quota exceeded",
     "not enough space on the disk",
+    "database or disk is full",  # SQLite
 )
 # The numeric spellings, bounded so ``[WinError 390]`` / ``[Errno 280]`` never
 # match. Windows ERROR_DISK_FULL (112) and ERROR_HANDLE_DISK_FULL (39); ENOSPC
@@ -423,6 +431,16 @@ def is_disk_full_error(reason: "BaseException | str | None") -> bool:
         return _has_disk_full_signature((reason or "").lower())
     except Exception:
         return False
+
+
+def reraise_disk_full(exc: BaseException) -> None:
+    """Raise ``exc`` again when the disk is full, else return.
+
+    For routes that answer their own short message: the app's error handler names
+    a full disk and says where to free space, which "failed to save" does not.
+    """
+    if is_disk_full_error(exc):
+        raise exc
 
 
 def is_hf_connectivity_error(reason: Optional[str]) -> bool:

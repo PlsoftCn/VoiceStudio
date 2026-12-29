@@ -483,6 +483,54 @@ it.each([
   },
 );
 
+it('says in the app language that an earlier engine is still running (#5087)', () => {
+  backendStatus.message = 'An earlier VoiceStudio engine is still running and is using C:\\data.';
+
+  renderGate('crashed');
+
+  expect(screen.getByText(i18n.t('backend.setup_files_locked'))).toBeInTheDocument();
+  // The folder stays available for a report.
+  openPanel('setup.more_fixes');
+  expect(screen.getByLabelText(i18n.t('backend.log_label'))).toHaveTextContent('C:\\data');
+});
+
+it.each([
+  [
+    'The engine could not start because the disk is full: [Errno 28] No space left on device',
+    'backend.data_disk_full',
+  ],
+  [
+    "The engine could not start because the disk of another folder is full: [Errno 28] No space left on device: '/mnt/models/hub'",
+    'tts_errors.disk_full',
+  ],
+  [
+    "The engine could not start because it cannot write to its data folder: [Errno 13] Permission denied: '~/OmniVoice/voices'",
+    'backend.setup_access',
+  ],
+  [
+    'The engine could not start because its database is damaged: file is not a database',
+    'backend.database_damaged',
+  ],
+])('explains a data folder problem in the app language: %s', (message, key) => {
+  backendStatus.message = message;
+  backendStatus.runtimePath = 'C:\\VoiceStudio\\runtime';
+
+  renderGate('crashed');
+
+  const text = i18n.t(key, {
+    retry: i18n.t('backend.retry'),
+    guide: i18n.t('backend.fix_docs'),
+  });
+  expect(text).not.toContain('{{');
+  expect(screen.getByText(text)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: i18n.t('backend.fix_docs') })).toBeInTheDocument();
+  // Moving the engine folder would not help, so Retry is the action.
+  expect(screen.queryByTestId('backend-cause')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: i18n.t('backend.retry') })).toBeInTheDocument();
+  openPanel('setup.more_fixes');
+  expect(screen.getByLabelText(i18n.t('backend.log_label'))).toHaveTextContent(message);
+});
+
 it('shows no advice for a failure it cannot classify', () => {
   backendStatus.message = 'Backend exited unexpectedly (exit code 1).';
 
@@ -935,7 +983,7 @@ it('labels the binary disk preflight units as GiB and a minimum rather than a do
   backendStatus.runtimeFreeGib = 6;
   renderGate('setup_required');
   expect(screen.getByTestId('setup-free-space')).toHaveTextContent(
-    '6 GiB free on this drive; at least 5 GiB needed for the runtime',
+    '6 GB free on this drive; at least 5 GB needed for the runtime',
   );
 });
 
@@ -987,6 +1035,10 @@ it('offers help links before opening either install option', () => {
     expect.stringContaining('social/discord.svg'),
   );
   expect(screen.getByTestId('backend-gate-scroll')).not.toContainElement(footer);
+  // The one step a new user must take stays in view in the smallest window.
+  expect(footer).toContainElement(
+    screen.getByRole('button', { name: i18n.t('modelMaintenance.install') }),
+  );
   const header = within(screen.getByRole('banner'));
   expect(header.getByRole('link', { name: i18n.t('setupHelp.discord_short') })).toHaveAttribute(
     'href',
@@ -1234,7 +1286,7 @@ it('shows the install action, region and Python on first launch, and opens remot
     );
     const install = screen.getByRole('button', { name: i18n.t('modelMaintenance.install') });
     expect(install).toBeEnabled();
-    expect(screen.getByTestId('setup-help-links').parentElement).toContainElement(install);
+    expect(screen.getByRole('contentinfo')).toContainElement(install);
     const runtimeSection = screen
       .getByRole('heading', {
         name: i18n.t('settings.python_runtime_title'),
@@ -1470,6 +1522,16 @@ it('offers independent diagnostic consent before setup and keeps the choice thro
     fireEvent.click(toggle);
     await waitFor(() => expect(setConsent).toHaveBeenCalledWith(false));
     await waitFor(() => expect(toggle).not.toBeChecked());
+    // Answered: the installing screen does not bring the question back.
+    backendStatus.stage = 'installing';
+    view.rerender(
+      <BackendGate>
+        <div>workspace</div>
+      </BackendGate>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('switch', { name: i18n.t('diagnostics.title') })).toBeNull(),
+    );
   } finally {
     localStorage.removeItem('voicestudio.setup.analytics-consent.v1');
   }
@@ -1507,7 +1569,8 @@ it('reports a language load failure and clears it on a successful choice', async
     renderGate('setup_required');
     const choose = () => {
       fireEvent.click(screen.getByRole('button', { name: i18n.t('settings.language') }));
-      fireEvent.click(screen.getByRole('option', { name: /Deutsch/i }));
+      // By text: a role query computes the name of all 51 options, seconds on a busy machine.
+      fireEvent.click(screen.getByText(/Deutsch/i).closest('[role="option"]')!);
     };
     choose();
     const message = await screen.findByText(i18n.t('settings.save_failed'));

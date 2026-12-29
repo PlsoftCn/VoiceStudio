@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import wave
 import sys
 import threading
 import types
@@ -48,6 +49,8 @@ def env(monkeypatch, tmp_path, watermark):
     monkeypatch.setattr(watermark, "_repaired_cards", set(), raising=False)
     monkeypatch.setattr(watermark, "_audioseal_available", True)
     monkeypatch.setattr(watermark, "is_enabled", lambda: True)
+    # The app's own download has its tests in test_watermark_sources.py.
+    monkeypatch.setattr(watermark, "_fetch_checkpoint", lambda _card: None)
 
     paths = {
         card: watermark._audioseal_checkpoint_path(watermark._KNOWN_CHECKPOINTS[card])
@@ -333,7 +336,12 @@ async def test_detect_route_does_not_return_a_negative_for_an_unavailable_detect
     monkeypatch.setattr(route, "detect_watermark", lambda *_: verdict)
 
     def clip():
-        return UploadFile(file=io.BytesIO(b"audio"), filename="clip.wav")
+        content = io.BytesIO()
+        with wave.open(content, "wb") as sound:
+            sound.setparams((1, 2, 24000, 0, "NONE", ""))
+            sound.writeframes(bytes(4800))
+        content.seek(0)
+        return UploadFile(file=content, filename="clip.wav")
 
     assert await route.detect_audio_watermark(clip()) == verdict
     verdict["error"] = "private cache path"

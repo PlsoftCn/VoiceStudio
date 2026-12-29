@@ -1056,10 +1056,14 @@ def required_reference_transcript(ref_audio, ref_text):
         return ref_text
     if not isinstance(ref_audio, str) or not ref_audio:
         return None
+    from services.inference_cancellation import InferenceCancelled
+
     try:
         from services.asr_backend import transcribe_reference
 
         return transcribe_reference(ref_audio) or None
+    except InferenceCancelled:
+        raise  # a stopped job must not go on to the engine
     except Exception as exc:  # noqa: BLE001 - the engine names the missing transcript
         logger.warning("reference transcript for a cloning engine failed: %s", exc)
         return None
@@ -1113,8 +1117,6 @@ _passage_choices: "OrderedDict[tuple, tuple[int, str, bool]]" = OrderedDict()
 # Env pins mirrored from the ASR backends. A model change must change this key
 # even when the backend id stays the same (#2281).
 _ASR_MODEL_PINS = {
-    "whisperx": ("ASR_MODEL_WHISPERX", "large-v3"),
-    "mlx-whisper": ("ASR_MODEL", "mlx-community/whisper-large-v3-mlx"),
     "parakeet-mlx": ("ASR_MODEL_PARAKEET_MLX", "mlx-community/parakeet-tdt-0.6b-v3"),
     "nemo-parakeet": ("ASR_MODEL_NEMO", "nvidia/parakeet-tdt-0.6b-v3"),
     "moonshine": ("ASR_MODEL_MOONSHINE", "moonshine/base"),
@@ -1124,7 +1126,9 @@ _ASR_MODEL_PINS = {
 def _recognizer_label(ab, backend: str) -> str:
     """``backend:model`` for one configured recognizer, or "" when unnamed."""
     if backend == "faster-whisper":
-        return "faster-whisper:" + ab.faster_whisper_model_id()
+        return "faster-whisper:" + ab._load_model_id(backend)
+    if backend in ("whisperx", "mlx-whisper"):
+        return backend + ":" + ab._load_model_id(backend)
     if backend == "faster-whisper-isolated":
         pinned = os.environ.get("ASR_MODEL_FW") or ab.faster_whisper_model_id()
         return "faster-whisper-isolated:" + pinned
@@ -1162,10 +1166,10 @@ def _capture_recognizer_label(ab) -> str:
         return "parakeet-mlx:" + model
     ok, _reason = ab.MLXWhisperBackend.is_available()
     if ok:
-        return "mlx-whisper:" + ab._MLX_MODEL_TURBO
+        return ":".join(ab._capture_whisper_pick("mlx-whisper"))
     ok, _reason = ab.FasterWhisperBackend.is_available()
     if ok:
-        return "faster-whisper:" + ab.faster_whisper_model_id()
+        return ":".join(ab._capture_whisper_pick("faster-whisper"))
     model = os.environ.get(
         "OMNIVOICE_PYTORCH_ASR_MODEL", "openai/whisper-large-v3-turbo",
     )
@@ -1392,6 +1396,8 @@ def _omnivoice_installed_passage(ref_audio: str) -> Optional[tuple[str, str]]:
     if len(audio) > window * CLONE_REF_MAX_WINDOWS:
         _remember_passage(ref_audio, _NO_PASSAGE, "")
         return None
+    from services.inference_cancellation import InferenceCancelled
+
     try:
         import soundfile as sf
         from services.asr_backend import transcribe_reference
@@ -1414,6 +1420,14 @@ def _omnivoice_installed_passage(ref_audio: str) -> Optional[tuple[str, str]]:
         try:
             sf.write(path, chunk, sr)
             text = (transcribe_reference(path) or "").strip()
+        except InferenceCancelled:
+            # Not "no words": that would be remembered for this voice.
+            for leftover in filter(None, (path, best_path)):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass  # a leftover temp clip is harmless; the cancel must go on
+            raise
         except Exception:
             logger.warning("window transcription failed")
             text = ""
@@ -1696,11 +1710,15 @@ def _get_clone_prompt(
                 # the same audio again cannot help and costs a full ASR load.
                 recognition_found_nothing = reference_asr == "empty"
             else:
+                from services.inference_cancellation import InferenceCancelled
+
                 try:
                     from services.asr_backend import transcribe_reference
 
                     ref_text = transcribe_reference(ref_audio)
                     recognition_found_nothing = not ref_text
+                except InferenceCancelled:
+                    raise
                 except Exception as e:  # noqa: BLE001 — model fallback remains available
                     logger.warning("reference transcript resolution failed: %s", e)
             if ref_text and unresolved_key is not None:
@@ -2399,6 +2417,49 @@ def prepare_cosyvoice_reference(kw: dict) -> None:
         kw["ref_text"] = None
 
 
+#: The GPT-SoVITS server refuses clips under 3 s and over 10 s. A longer clip
+#: is cut a little shorter, to leave room for resampling before it measures.
+_GPTSOVITS_REF_MIN_S = 3.0
+_GPTSOVITS_REF_MAX_S = 10.0
+_GPTSOVITS_REF_CUT_S = 9.5
+#: Its error answers are a line or two of JSON; no more than this is read.
+_GPTSOVITS_REFUSAL_MAX = 64 * 1024
+
+
+def prepare_gptsovits_reference(ref_audio: str, ref_text: Optional[str]) -> tuple[str, str]:
+    """A clip the GPT-SoVITS server accepts, and what is said in it.
+
+    Most saved voices are longer than its 10 s limit. The cut clip gets a
+    transcript of its own from the installed recognizer: with the text of the
+    whole clip the server answers with near-silence. Without a recognizer the
+    text stays empty, which its v1/v2 models accept.
+    """
+    duration = reference_duration_s(ref_audio)
+    if duration is None:
+        return ref_audio, ref_text or ""  # a path only the server can read
+    if duration < _GPTSOVITS_REF_MIN_S:
+        raise TTSInputError(
+            f"GPT-SoVITS needs a voice clip of 3 to 10 seconds, and this one has {duration:.1f}. "
+            "Use a longer recording of the voice.")
+    if duration <= _GPTSOVITS_REF_MAX_S:
+        return ref_audio, ref_text or ""
+    prepared = _prepare_voxcpm_ref(
+        ref_audio, max_s=_GPTSOVITS_REF_CUT_S, label="GPT-SoVITS", prefix="gptsovits_ref_")
+    spoken = reference_duration_s(prepared)
+    if spoken is not None and spoken < _GPTSOVITS_REF_MIN_S:
+        raise TTSInputError(
+            f"GPT-SoVITS needs a voice clip with 3 to 10 seconds of speech, and this one has {spoken:.1f}; "
+            "the rest is silence. Use a longer recording of the voice.")
+    if spoken is not None and spoken > _GPTSOVITS_REF_MAX_S:
+        # Returned as it was: silent all through, or it could not be cut.
+        raise TTSInputError(
+            f"GPT-SoVITS needs a voice clip of 3 to 10 seconds, and this one has {spoken:.1f} "
+            "without speech that could be cut out. Use a clear recording of the voice.")
+    if prepared not in _VOXCPM_CAPPED_REFS:
+        return prepared, ref_text or ""  # only silence was cut
+    return prepared, required_reference_transcript(prepared, None) or ""
+
+
 def _prepare_voxcpm_ref(
     path: str,
     *,
@@ -2966,6 +3027,13 @@ class KittenTTSBackend(TTSBackend):
         "expr-voice-5-m", "expr-voice-5-f",
     ]
     DEFAULT_VOICE = "expr-voice-2-f"
+    # The model's own names for these ids (``voice_aliases`` in its config.json).
+    PRESET_VOICE_NAMES = {
+        "expr-voice-2-f": "Bella", "expr-voice-2-m": "Jasper",
+        "expr-voice-3-f": "Luna", "expr-voice-3-m": "Bruno",
+        "expr-voice-4-f": "Rosie", "expr-voice-4-m": "Hugo",
+        "expr-voice-5-f": "Kiki", "expr-voice-5-m": "Leo",
+    }
 
     def __init__(self):
         self._model = None
@@ -4224,6 +4292,9 @@ class GPTSoVITSBackend(TTSBackend):
     id = "gpt-sovits"
     display_name = "GPT-SoVITS (5 langs, zero-shot, RTF 0.014, MIT)"
     supports_voice_design = False  # api_v2 needs a reference clip for every request
+    # Up to this a clip is sent whole; prepare_gptsovits_reference cuts longer ones.
+    max_ref_seconds = _GPTSOVITS_REF_MAX_S
+    ref_strategy = "head"
     # The api_v2 body carries text/lang/ref/speed only — no quality knobs (#3654).
     supports_num_step = False
     supports_guidance_scale = False
@@ -4304,8 +4375,7 @@ class GPTSoVITSBackend(TTSBackend):
         # (profile or upload) wins; plain TTS falls back to the environment.
         from_request = bool(ref_audio)
         if from_request:
-            clip = ref_audio
-            transcript = ref_text or ""
+            clip, transcript = prepare_gptsovits_reference(ref_audio, ref_text)
             prompt_lang = "auto"  # a profile stores the output language, not the clip's
         else:
             clip = os.environ.get("OMNIVOICE_GPTSOVITS_REF_AUDIO") or None
@@ -4337,6 +4407,9 @@ class GPTSoVITSBackend(TTSBackend):
         if speed != 1.0:
             body["speed_factor"] = float(speed)
 
+        from services.inference_cancellation import raise_if_cancelled
+
+        raise_if_cancelled()  # cutting and transcribing a long clip takes a while
         try:
             with open_trusted_endpoint(
                 self._url,
@@ -4345,13 +4418,28 @@ class GPTSoVITSBackend(TTSBackend):
                 body=json.dumps(body).encode("utf-8"),
                 content_type="application/json",
                 timeout=120,
+                allowed_statuses={400},  # its body says what was wrong
             ) as resp:
-                audio_bytes = resp.read()
+                refused = getattr(resp, "status", 200) == 400
+                audio_bytes = resp.read(_GPTSOVITS_REFUSAL_MAX + 1) if refused else resp.read()
         except Exception as e:
             raise RuntimeError(
                 f"GPT-SoVITS API call failed: {e}. "
                 f"Ensure the server is running at {self._url}"
             )
+        if refused:
+            try:
+                # A longer answer was cut off: no JSON, whatever its start looks like.
+                answer = json.loads(audio_bytes) if len(audio_bytes) <= _GPTSOVITS_REFUSAL_MAX else {}
+                reason = str(answer.get("Exception") or answer.get("message") or "")
+            except (ValueError, AttributeError):
+                reason = ""
+            from core.scrub import scrub_text
+
+            reason = scrub_text(reason)  # it can name files in the user's folders
+            raise RuntimeError(
+                "The GPT-SoVITS server refused the request: "
+                + (" ".join(reason.split())[:300] or "it gave no readable reason; see its own window or log"))
 
         # Parse the WAV response
         import io
@@ -4981,12 +5069,14 @@ def preset_voices_of(cls) -> list[str]:
     return [v for v in voices if isinstance(v, str)]
 
 
-def list_backends(*, include_hidden: bool = False) -> list[dict]:
+def list_backends(*, include_hidden: bool = False, only: str | None = None) -> list[dict]:
     """Enumerate every registered backend with its availability state.
 
     On MPS, the explicit ``omnivoice-subprocess`` compatibility entry is
     omitted unless ``include_hidden`` is true. Internal callers validating or
-    retaining that stored id must opt in to hidden entries.
+    retaining that stored id must opt in to hidden entries. ``only`` lists that
+    one engine: probing the others imports their libraries, which takes long on
+    a first run.
 
     Per-entry shape (ENGINE-05 + ENGINE-06):
 
@@ -5017,6 +5107,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
           "supports_voice_design": Optional[bool],  # False = needs a reference clip;
                                                     #   None = undeclared (design allowed)
           "preset_voices":  list[str],              # built-in voice ids a request may pick (``voice``); [] = none
+          "preset_voice_names": dict[str, str],     # names to show for those ids; an id without one is shown as is
           "default_voice":  Optional[str],          # preset used when none is picked
           "max_ref_seconds": Optional[float],       # seconds of a clone clip the engine uses
           "ref_strategy": Optional[str],            # "best_window" | "head" | "full"; None = unverified
@@ -5059,7 +5150,9 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
     installable = _sidecar_installable_ids()
 
     out: list[dict] = []
-    for bid, cls in _REGISTRY.items():
+    # Reading a lazy entry imports its module, so choose before reading.
+    for bid in [b for b in _REGISTRY if only is None or b == only]:
+        cls = _REGISTRY[bid]
         if not include_hidden and caps.family == "mps" and bid == "omnivoice-subprocess":
             continue
         # The MLX twin of OmniVoice is not listed where MLX cannot exist.
@@ -5174,6 +5267,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
             # engine really uses and how it picks it. None = not verified.
             "max_ref_seconds": getattr(cls, "max_ref_seconds", None),
             "preset_voices": preset_voices_of(cls),
+            "preset_voice_names": dict(getattr(cls, "PRESET_VOICE_NAMES", None) or {}),
             "default_voice": getattr(cls, "DEFAULT_VOICE", None) if preset_voices_of(cls) else None,
             "ref_strategy": getattr(cls, "ref_strategy", None),
             "install_hint": _INSTALL_HINTS.get(bid),
@@ -5480,7 +5574,7 @@ def active_routing() -> dict | None:
     try:
         # runner-agnostic on purpose: routing verdict display; generation routes map it with effective_engine_id().
         active = active_backend_id()
-        for b in list_backends(include_hidden=True):
+        for b in list_backends(include_hidden=True, only=active):
             if b.get("id") == active:
                 return {
                     "engine": active,
@@ -5597,6 +5691,15 @@ def ensure_active_engine_licence() -> None:
     ensure_engine_licence(cls)
 
 
+def shares_engine_instance(cls) -> bool:
+    """Whether the active-engine slot follows the shared engine cache for ``cls``.
+
+    One MLX engine per process, and one child process per isolated engine:
+    otherwise streaming and Generate would each keep the same model in memory.
+    """
+    return getattr(cls, "id", None) == "omnivoice-mlx" or hasattr(cls, "sidecar_script")
+
+
 def get_active_tts_backend(*, model=None) -> TTSBackend:
     """Return the configured backend, reusing a cached instance and releasing
     the previous engine on a switch (MM2-01).
@@ -5655,7 +5758,9 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
         # already released any *different* previous engine.
         return OmniVoiceBackend(model=model)
 
-    if bid == "omnivoice-mlx" and _active_instance_id == bid:
+    mlx = bid == "omnivoice-mlx"
+    shares_instance = shares_engine_instance(cls)
+    if shares_instance and _active_instance_id == bid:
         # The shared cache entry may have been dropped (runner switch) or swept
         # since this slot was filled: follow it, never keep a second copy.
         # Resolve, publish and return under one hold of the cache lock: a
@@ -5670,16 +5775,16 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
             _active_instance = shared
             _active_instance_id = bid
             _active_mlx_model_key = mlx_model_key
-        if stale is not None:
+        # A child process dropped from the cache was stopped there, and its
+        # ``unload`` goes by engine id: it would stop the shared one instead.
+        if stale is not None and mlx:
             _retire_and_stop(stale)
         return shared
 
     if _active_instance is None or _active_instance_id != bid:
         if cls is OmniVoiceBackend:
             _active_instance = OmniVoiceBackend(model=model)
-        elif bid == "omnivoice-mlx":
-            # One MLX engine per process: share the API path's cached instance
-            # so there is a single model, broker and lock (not two copies).
+        elif shares_instance:
             # Published and returned under the cache lock, as above.
             with _ENGINE_CACHE_LOCK:
                 shared = _active_instance = get_engine_instance(cls)
@@ -5896,12 +6001,13 @@ def get_engine_instance(cls, *, now: Optional[float] = None):
         if inst is None:
             # A runner switch away and back while a request still holds the
             # engine leaves the first instance retired but alive (loaded model,
-            # running broker). Take it back instead of building a second engine
+            # running broker or child process). Take it back instead of building a second engine
             # and broker next to it; it is only reused when still built for the
             # wanted model.
             retired = _RETIRED_ENGINES.get(cls) or []
             for cand in list(retired):
-                if hasattr(cand, "shutdown_broker") and not _built_for_other_model(cls, cand):
+                shared = hasattr(cand, "shutdown_broker") or hasattr(cls, "sidecar_script")
+                if shared and not _built_for_other_model(cls, cand):
                     retired.remove(cand)
                     inst = cand
                     _DROPPED_ENGINES.discard(cand)

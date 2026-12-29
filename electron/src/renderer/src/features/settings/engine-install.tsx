@@ -2,6 +2,7 @@ import { trackEngine, engineInstallQuery } from '@/lib/install-activity';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { CancelInstallButton } from './cancel-install-button';
 import { Link } from '@tanstack/react-router';
 import { Trash2Icon, HardDriveIcon, XIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -138,6 +139,15 @@ export function EngineInstall({
               }}
             />
           )}
+          {!starting &&
+            status.data?.job?.state === 'running' &&
+            status.data.install_allowed !== false && (
+              <CancelInstallButton
+                path={`/engines/sidecar/${encodeURIComponent(id)}/install`}
+                cancelling={status.data.job.cancelling}
+                onRequested={status.refetch}
+              />
+            )}
           {removable && (
             <Button
               size="sm"
@@ -187,7 +197,7 @@ export function EngineInstall({
           />
           <span className="min-w-0 flex-1 basis-48">
             {t('modelMaintenance.freeSpace', {
-              size: Math.ceil(((disk.required - disk.free) * 10) / 2 ** 30) / 10 + ' GiB',
+              size: Math.ceil(((disk.required - disk.free) * 10) / 2 ** 30) / 10 + ' GB',
             })}
           </span>
           <Link to="/settings/storage" className="font-medium underline underline-offset-4">

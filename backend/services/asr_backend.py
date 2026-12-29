@@ -993,8 +993,8 @@ class WhisperXBackend(ASRBackend):
     gpu_compat = ("cuda", "cpu")
     gpu_self_test_policy = "fallback"  # _pick_device always honors failure_warning()
 
-    def __init__(self):
-        self._model_name = os.environ.get("ASR_MODEL_WHISPERX", "large-v3")
+    def __init__(self, model_name: str | None = None):
+        self._model_name = model_name or _load_model_id("whisperx")
         self._asr = None
         self._device, self._compute_type = self._pick_device()
 
@@ -1527,7 +1527,7 @@ class FasterWhisperBackend(ASRBackend):
         # Defaulting to the CTranslate2-converted large-v3 repo. Matches
         # KNOWN_MODELS in api/routers/setup.py so the first-run wizard
         # downloads what the backend will actually load.
-        self._model_name = model_name or faster_whisper_model_id()
+        self._model_name = model_name or _load_model_id("faster-whisper")
         self._model = None  # lazy — first transcribe() loads weights
         # Set by _ensure_model() to the device/compute_type that actually loaded
         # (after the #551 compute_type / #255 OOM→CPU fallback chain).
@@ -1846,7 +1846,7 @@ class MLXWhisperBackend(ASRBackend):
     gpu_compat = ("mps", "cpu")
 
     def __init__(self, model_name: str | None = None):
-        self._model_name = model_name or mlx_whisper_model_id()
+        self._model_name = model_name or _load_model_id("mlx-whisper")
 
     @classmethod
     def is_available(cls) -> tuple[bool, str]:
@@ -2666,97 +2666,144 @@ class ParakeetMLXBackend(ASRBackend):
 # ── Moonshine (edge-optimized, variable-length — from ASR Leaderboard) ─────
 
 
-class MoonshineASRBackend(ASRBackend):
-    """Moonshine ASR via moonshine-voice or ONNX runtime.
+#: Moonshine loses and repeats sentences in long audio; with pieces of this
+#: length, cut at pauses, both sizes kept every sentence.
+_MOONSHINE_MAX_CHUNK_S = 30.0
 
-    Optimized for edge/CPU deployment. Variable-length processing
-    (no 30s padding waste like Whisper). Sub-200ms latency.
-    Great for live capture and CPU-only environments.
+
+def _moonshine_onnx_folder(name: str) -> str | None:
+    """Folder with the ONNX files, when the user set up ``useful-moonshine-onnx``
+    themselves. It keeps working; new setups need no extra package."""
+    import importlib.util
+
+    if importlib.util.find_spec("moonshine_onnx") is None:
+        return None
+    folder = name
+    if not os.path.isabs(folder):
+        size = name.rsplit("/", 1)[-1].lower().removeprefix("moonshine-")
+        if size not in ("base", "tiny"):
+            return None
+        from huggingface_hub import try_to_load_from_cache
+
+        encoder = try_to_load_from_cache(
+            "UsefulSensors/moonshine", f"onnx/merged/{size}/float/encoder_model.onnx")
+        if not isinstance(encoder, str):
+            return None
+        folder = os.path.dirname(encoder)
+    try:
+        complete = all(os.path.getsize(os.path.join(folder, file)) > 0
+                       for file in ("encoder_model.onnx", "decoder_model_merged.onnx"))
+    except OSError:
+        return None
+    return folder if complete else None
+
+
+def _moonshine_folder(name: str) -> str | None:
+    """Complete local folder with the files the bundled transformers loads."""
+    folder = name if os.path.isabs(name) else _resolve_model_source(_licence_repo(name) or "")
+    try:
+        complete = os.path.isabs(folder) and all(
+            os.path.getsize(os.path.join(folder, file)) > 0
+            for file in ("config.json", "preprocessor_config.json", "tokenizer.json", "model.safetensors"))
+    except OSError:
+        return None
+    return folder if complete else None
+
+
+class MoonshineASRBackend(ASRBackend):
+    """Moonshine through the transformers library the app already ships.
+
+    Small English models for the CPU: variable-length input, so a short clip is
+    not padded to 30 seconds as with Whisper. Loads what the Model Catalogue
+    installs (``UsefulSensors/moonshine-base`` / ``-tiny``).
     """
     id = "moonshine"
     gpu_compat = ("cpu",)  # edge/CPU-optimized by design
-    display_name = "Moonshine (edge-optimized, ONNX)"
+    display_name = "Moonshine (edge-optimized)"
 
     def __init__(self):
-        self._model_name = os.environ.get(
-            "ASR_MODEL_MOONSHINE", "moonshine/base"
-        )
+        self._model_name = os.environ.get("ASR_MODEL_MOONSHINE") or "moonshine/base"
         self._transcriber = None
+        self._load_lock = threading.Lock()
 
     @classmethod
     def is_available(cls) -> tuple[bool, str]:
-        try:
-            import moonshine_onnx  # noqa: F401
-            return True, "ready (moonshine_onnx)"
-        except ImportError:
-            pass
-        try:
-            from moonshine_voice import Transcriber  # noqa: F401
-            return True, "ready (moonshine_voice)"
-        except ImportError:
-            pass
-        return False, (
-            "moonshine not installed. Install with: "
-            "uv pip install moonshine-onnx  (or moonshine-voice)"
-        )
+        import importlib.util
+
+        if importlib.util.find_spec("transformers") is None:
+            return False, "transformers not installed"
+        return True, "ready"
+
+    def ensure_loaded(self) -> None:
+        with self._load_lock:
+            if self._transcriber is None:
+                self._transcriber = self._load()
+
+    def _load(self):
+        """A function from 16 kHz mono samples to text."""
+        folder = _moonshine_folder(self._model_name)
+        onnx = None if folder else _moonshine_onnx_folder(self._model_name)
+        if onnx:
+            import moonshine_onnx
+
+            model = moonshine_onnx.MoonshineOnnxModel(
+                models_dir=onnx, model_name=os.path.basename(os.path.normpath(onnx)))
+            return lambda samples: " ".join(moonshine_onnx.transcribe(samples, model=model))
+
+        import torch
+        from transformers import AutoProcessor, MoonshineForConditionalGeneration
+
+        if folder:
+            source, where = folder, {"local_files_only": True}
+        elif getattr(self, "_installed_only", False):
+            raise FileNotFoundError("The installed Moonshine model is no longer complete")
+        else:
+            source = _local_model_source(_licence_repo(self._model_name) or self._model_name)
+            from services.hf_revisions import CURATED_REVISIONS
+
+            where = {"revision": CURATED_REVISIONS.get(source), "local_files_only": _local_only.get()}
+        processor = AutoProcessor.from_pretrained(source, **where)  # nosec B615 -- catalogue models are pinned
+        model = MoonshineForConditionalGeneration.from_pretrained(source, **where).eval()  # nosec B615
+
+        def transcribe(samples) -> str:
+            inputs = processor(samples, sampling_rate=16000, return_tensors="pt")
+            # The authors' limit: speech has at most about 6.5 tokens a second,
+            # anything beyond that is the model repeating itself.
+            limit = max(8, int(len(samples) / 16000 * 6.5))
+            with torch.inference_mode():
+                tokens = model.generate(**inputs, max_new_tokens=limit)
+            return processor.batch_decode(tokens, skip_special_tokens=True)[0]
+
+        return transcribe
 
     def transcribe(self, audio_path: str, *, word_timestamps: bool = True) -> dict:
-        logger.info(
-            "Moonshine transcribing %s (model=%s)",
-            audio_path, self._model_name,
-        )
-        # Try moonshine_onnx first (lighter), then moonshine_voice
-        try:
-            import moonshine_onnx
-            if getattr(self, "_offline_directory", None) and self._transcriber is None:
-                self._transcriber = moonshine_onnx.MoonshineOnnxModel(
-                    models_dir=self._offline_directory, model_name=self._model_name,
-                )
-            text = moonshine_onnx.transcribe(audio_path, model=self._transcriber or self._model_name)
-            if isinstance(text, list):
-                text = " ".join(text)
-        except ImportError:
-            if getattr(self, "_offline_directory", None):
-                raise  # never fall through to a by-name download
-            from moonshine_voice import Transcriber
-            if self._transcriber is None:
-                self._transcriber = Transcriber(model=self._model_name)
-            text = self._transcriber.transcribe_file(audio_path)
-            if isinstance(text, list):
-                text = " ".join(text)
+        self.ensure_loaded()
+        logger.info("Moonshine transcribing %s (model=%s)", audio_path, self._model_name)
+        from services.inference_cancellation import raise_if_cancelled
 
-        # Moonshine returns plain text without timestamps in basic mode.
-        # Build minimal segments structure.
-        segments_out = []
-        if text and text.strip():
-            # Get audio duration for rough segment bounds
-            try:
-                import soundfile as sf
-                info = sf.info(audio_path)
-                duration = info.duration
-            except Exception:
-                duration = None
-
-            segments_out.append({
-                "text": text.strip(),
-                "start": 0.0,
-                "end": duration,
-                "words": [],
-            })
-
-        chunks = [
-            {"text": seg["text"], "timestamp": (seg["start"], seg["end"])}
-            for seg in segments_out
-        ]
+        samples, sr = _load_audio_16k_mono_f32(audio_path)
+        segments, start = [], 0
+        for chunk in _split_sherpa_offline_chunks(samples, sr, _MOONSHINE_MAX_CHUNK_S):
+            raise_if_cancelled()
+            end = start + len(chunk)
+            # Under 0.1 s is too short for the model, and it invents a word for
+            # digital silence.
+            if len(chunk) >= sr // 10 and float(abs(chunk).max()) > 1e-3:
+                text = self._transcriber(chunk).strip()
+                if text:
+                    segments.append({"text": text, "start": start / sr, "end": end / sr, "words": []})
+            start = end
         return {
-            "chunks": chunks,
-            "segments": segments_out,
+            "chunks": [{"text": s["text"], "timestamp": (s["start"], s["end"])} for s in segments],
+            "segments": segments,
             "language": "en",
+            # The bounds are where the audio was cut, not where words are.
             "timestamps_available": False,
         }
 
     def unload(self) -> None:
-        self._transcriber = None
+        with self._load_lock:
+            self._transcriber = None
 
 
 # ── sherpa-onnx live dictation (ONNX, CPU, streaming + offline) ─────────────
@@ -2963,13 +3010,11 @@ class SherpaDictationBackend(ASRBackend):
                 "sherpa-onnx offline decode split %.1fs audio into %d chunks (max=%.0fs)",
                 len(samples) / float(sr), len(chunks), max_chunk_s,
             )
-        from services.inference_cancellation import current_cancellation
+        from services.inference_cancellation import raise_if_cancelled
 
-        scope = current_cancellation()
         parts = []
         for chunk in chunks:
-            if scope is not None and scope.cancelled.is_set():
-                raise RuntimeError("Inference request was cancelled")
+            raise_if_cancelled()
             s = self._rec.create_stream()
             s.accept_waveform(sr, chunk)
             self._rec.decode_stream(s)
@@ -3589,7 +3634,7 @@ _INSTALL_HINTS: dict[str, str] = {
         "mac-ARM source installs since 0.3.22. Parakeet TDT v3 on the GPU via "
         "MLX: 25 European languages, word timestamps, ~2 GB unified memory.)"
     ),
-    "moonshine":       "uv pip install moonshine-onnx  (or moonshine-voice; edge/CPU-optimized ASR)",
+    "moonshine":       "Included with VoiceStudio; install a Moonshine model from the Model Catalogue (small, English, CPU).",
     "funasr":          "pip install funasr  (SenseVoiceSmall + FSMN-VAD; CUDA or CPU)",
     "sherpa-onnx-asr": "uv add sherpa-onnx  (ONNX live dictation; CPU, cross-platform)",
     "openai-compat-asr": (
@@ -3909,7 +3954,149 @@ def active_backend_id() -> str:
     picked = prefs.get("asr_backend")
     if picked:
         return picked
-    return _auto_detect()
+    stand_in = _installed_whisper_stand_in()
+    return stand_in[0] if stand_in else _auto_detect()
+
+
+# ── Installed stand-in for a missing default model ──────────────────────────
+# Auto-detect picks an engine for the hardware; its default model may not be the
+# Whisper model this user downloaded. Transcribing with the installed one beats
+# answering "no speech-to-text model is installed".
+#
+# Multilingual Whisper only, strongest first. A model limited to some languages
+# (distil-large-v3, Parakeet, Moonshine) would return wrong text for the others
+# without any error, so those run only when the user picks them.
+_STAND_IN_MLX = (
+    "mlx-community/whisper-large-v3-mlx",
+    "mlx-community/whisper-large-v3-turbo",
+)
+_STAND_IN_CT2 = (
+    "Systran/faster-whisper-large-v3",
+    "deepdml/faster-whisper-large-v3-turbo-ct2",
+    "Systran/faster-whisper-medium",
+    "Systran/faster-whisper-small",
+    "Systran/faster-whisper-base",
+)
+_STAND_IN_MLX_SMALL = ("mlx-community/whisper-tiny-mlx",)
+
+
+def _whisper_on_disk(repo: str | None) -> bool:
+    """A complete local copy, found without scanning the whole model cache."""
+    from services import model_catalogue as models
+
+    entry = models.catalogue_entry(repo) if repo else None
+    return entry is not None and any(
+        models.snapshot_is_complete(entry, path) for path in models._snapshot_dirs(repo))
+
+
+def _pick_installed_whisper(engine: str) -> tuple[str, str] | None:
+    """``(engine, repo)`` of the strongest installed Whisper model this host can
+    run in place of ``engine``'s own, or None."""
+    ct2_engine = None
+    if engine in ("whisperx", "faster-whisper"):
+        ct2_engine = engine
+    elif not os.environ.get("ASR_MODEL_WHISPERX") and _probe_available(WhisperXBackend):
+        ct2_engine = "whisperx"
+    elif _probe_available(FasterWhisperBackend):
+        ct2_engine = "faster-whisper"
+    candidates: list[tuple[str, str]] = []
+    if engine == "mlx-whisper":
+        candidates += [(engine, repo) for repo in _STAND_IN_MLX]
+    if ct2_engine:
+        candidates += [(ct2_engine, repo) for repo in _STAND_IN_CT2]
+    if engine == "mlx-whisper":
+        candidates += [(engine, repo) for repo in _STAND_IN_MLX_SMALL]
+    for chosen, repo in candidates:
+        # Never stand in with a model whose licence is not accepted (#2689).
+        if _whisper_on_disk(repo) and _licence_accepted(repo):
+            return chosen, repo
+    return None
+
+
+def _installed_whisper_stand_in() -> tuple[str, str] | None:
+    """What to run when auto-detect's engine has no model on disk but another
+    Whisper model is installed. None keeps the normal selection: always when the
+    user chose the engine or its model, or when the default model is there."""
+    try:
+        if _asr_backend_pinned():
+            return None
+        engine = _auto_detect()
+        if engine == "mlx-whisper":
+            chosen, default = os.environ.get("ASR_MODEL"), _MLX_MODEL_DEFAULT
+        elif engine == "whisperx":
+            chosen, default = os.environ.get("ASR_MODEL_WHISPERX"), _FASTER_WHISPER_DEFAULT
+        elif engine == "faster-whisper":
+            from core import prefs
+
+            chosen = prefs.resolve("asr_model_faster", env="ASR_MODEL_FASTER", default=None)
+            default = _FASTER_WHISPER_DEFAULT
+        else:
+            return None
+        if chosen or _whisper_on_disk(default):
+            return None
+        stand_in = _pick_installed_whisper(engine)
+    except Exception:  # noqa: BLE001 — a failed lookup keeps the normal selection
+        logger.warning("Looking for an installed speech-to-text model failed", exc_info=True)
+        return None
+    if stand_in is not None:
+        _log_stand_in(engine, *stand_in)
+    return stand_in
+
+
+@functools.lru_cache(maxsize=None)
+def _log_stand_in(engine: str, chosen: str, repo: str) -> None:
+    """Once per combination: selection runs on every request."""
+    logger.info("Speech to text: the default model of %s is not installed; using %s with %s",
+                engine, chosen, repo)
+
+
+def _load_model_id(engine: str) -> str:
+    """The Whisper model ``engine`` loads: the configured one, or the installed
+    stand-in when :func:`active_backend_id` is running on one."""
+    stand_in = _installed_whisper_stand_in()
+    if stand_in is not None and stand_in[0] == engine:
+        return stand_in[1]
+    if engine == "whisperx":
+        return os.environ.get("ASR_MODEL_WHISPERX", "large-v3")
+    if engine == "mlx-whisper":
+        return mlx_whisper_model_id()
+    return faster_whisper_model_id()
+
+
+def _whisper_models_key() -> str:
+    """The configured faster-whisper model, whether the user chose it (a chosen
+    one is never replaced), and the Whisper models that could stand in for it:
+    installed, with their licence accepted."""
+    from core import prefs
+
+    chosen = prefs.resolve("asr_model_faster", env="ASR_MODEL_FASTER", default=None)
+    try:
+        usable = [repo for repo in _STAND_IN_MLX + _STAND_IN_CT2 + _STAND_IN_MLX_SMALL
+                  if _whisper_on_disk(repo) and _licence_accepted(repo)]
+    except Exception:  # noqa: BLE001 — same as a failed lookup in the pick
+        usable = []
+    return ",".join([faster_whisper_model_id(), "chosen" if chosen else "auto", *usable])
+
+
+def _capture_whisper_pick(engine: str) -> tuple[str, str]:
+    """``(engine, model)`` for dictation's Whisper step on ``engine``: its own
+    model, or an installed one when that is missing and was not chosen."""
+    own = _MLX_MODEL_TURBO if engine == "mlx-whisper" else faster_whisper_model_id()
+    try:
+        from core import prefs
+
+        chosen = engine == "faster-whisper" and prefs.resolve(
+            "asr_model_faster", env="ASR_MODEL_FASTER", default=None)
+        if not chosen and not _whisper_on_disk(own):
+            stand_in = _pick_installed_whisper(engine)
+            if stand_in is not None:
+                # Dictation needs no word alignment, so skip WhisperX's extra pass.
+                found = "faster-whisper" if stand_in[0] == "whisperx" else stand_in[0]
+                if found == engine or FasterWhisperBackend.is_available()[0]:
+                    return found, stand_in[1]
+    except Exception:  # noqa: BLE001 — a failed lookup keeps the normal selection
+        logger.warning("Looking for an installed dictation model failed", exc_info=True)
+    return engine, own
 
 
 # Subprocess-isolated backends must be process-wide singletons: their
@@ -3985,15 +4172,18 @@ def _release_all_asr() -> None:
 
 def get_active_asr_backend(*, asr_pipe=None) -> ASRBackend:
     _ensure_asr_enabled()
-    bid = active_backend_id()
+    # Engine and model come from one lookup: a model installed or removed in
+    # between must not pair this engine with a model nobody checked.
+    stand_in = _installed_whisper_stand_in()
+    bid, model = stand_in if stand_in else (active_backend_id(), None)
     if bid == "pytorch-whisper":
         return PyTorchWhisperBackend(asr_pipe=asr_pipe)
     if bid == "mlx-whisper":
-        return MLXWhisperBackend()
+        return MLXWhisperBackend(model_name=model)
     if bid == "faster-whisper":
-        return FasterWhisperBackend()
+        return FasterWhisperBackend(model_name=model)
     if bid == "whisperx":
-        return WhisperXBackend()
+        return WhisperXBackend(model_name=model)
     if bid not in _REGISTRY:
         raise ValueError(f"Unknown ASR backend: {bid!r}. Known: {list(_REGISTRY)}")
     cls = _REGISTRY[bid]
@@ -4813,7 +5003,7 @@ _capture_backend_key: str | None = None
 # capture-ASR preload (runs in the GPU-pool thread) and the live-dictation WS
 # handlers (run on the event loop) resolve/replace the singleton, so the
 # check-then-build must be atomic to avoid two threads each building a model.
-_capture_backend_lock = threading.Lock()
+_capture_backend_lock = threading.RLock()
 
 # ── Idle release of the warm capture/dictation ASR (#1101 class) ────────────
 #
@@ -4856,9 +5046,60 @@ def capture_lease():
         with _capture_backend_lock:
             _capture_leases = max(0, _capture_leases - 1)
         _touch_capture()
+        _release_retired_capture()
         if not asr_enabled():
             # Turned off while this session was live: free it now, not when idle.
             release_idle_capture_backend(0.0)
+
+
+#: Dictation models another selection replaced, waiting for live sessions to end.
+_retired_capture: list[ASRBackend] = []
+
+
+@contextlib.contextmanager
+def _capture_selection() -> Iterator[None]:
+    """Hold the lock while a dictation model is selected, then free the one it
+    replaced. Dropping the reference is not enough: MLX and CTranslate2 keep
+    weights outside the instance, and once it is gone no unload can reach them.
+    Both steps share the lock, so overlapping selections each retire their own."""
+    try:
+        with _capture_backend_lock:
+            before = _capture_backend
+            try:
+                yield
+            finally:
+                if before is not None and before is not _capture_backend:
+                    _retired_capture.append(before)
+    finally:
+        _release_retired_capture()
+
+
+def _release_retired_capture() -> None:
+    """Unload replaced models once no live session can still be using one.
+    Never raises."""
+    with _capture_backend_lock:
+        if _capture_leases > 0:
+            return
+        mlx = [b for b in _retired_capture if isinstance(b, MLXWhisperBackend)]
+        retired = [b for b in _retired_capture if b not in mlx]
+        _retired_capture.clear()
+        # MLX Whisper has one library-level model: unloading an old instance
+        # would drop the weights a current one is using. Checked and unloaded
+        # (it only drops references) under the lock that installs a new one.
+        # Each one is unloaded: a busy one may still be loading, and frees its
+        # weights when it finishes.
+        if not any(isinstance(other, MLXWhisperBackend)
+                   for other in (_capture_backend, _transcribe_backend)):
+            for backend in mlx:
+                try:
+                    _unload_when_idle(backend)
+                except Exception:  # noqa: BLE001 — a failed release must not fail dictation
+                    logger.warning("releasing a replaced dictation model failed", exc_info=True)
+    for backend in retired:
+        try:
+            _unload_when_idle(backend)
+        except Exception:  # noqa: BLE001 — a failed release must not fail dictation
+            logger.warning("releasing a replaced dictation model failed", exc_info=True)
 
 
 def release_idle_capture_backend(idle_s: float, *, now: float | None = None) -> bool:
@@ -4912,7 +5153,7 @@ def get_sherpa_dictation_backend(model_id: str) -> "SherpaDictationBackend":
     ensure_accepted([spec.repo_id] if spec is not None else [])
     performance_tier = requested_tier("dictation")
     _touch_capture()  # any handout resets the idle clock
-    with _capture_backend_lock:
+    with _capture_selection():
         if (isinstance(_capture_backend, SherpaDictationBackend)
                 and _capture_backend_key == model_id
                 and _capture_backend.performance_tier == performance_tier):
@@ -5079,6 +5320,8 @@ def get_capture_asr_backend(*, skip_sherpa: bool = False) -> ASRBackend:
                                  CTranslate2 has no GPU path (#1529, #4317) and
                                  the pipeline's weights are already installed
       5. faster-whisper        — cross-platform CTranslate2 fallback
+      (2 and 5 use another installed Whisper model when their own is missing —
+      see :func:`_capture_whisper_pick`)
       6. pytorch-whisper       — last resort
 
     The caller should also pass ``word_timestamps=False`` to the returned
@@ -5094,7 +5337,8 @@ def get_capture_asr_backend(*, skip_sherpa: bool = False) -> ASRBackend:
     warm singleton, and an unaccepted model raises ``ModelLicenceNotAccepted``
     instead of falling through to another engine (#2689).
     """
-    backend = _select_capture_asr_backend(skip_sherpa=skip_sherpa)
+    with _capture_selection():
+        backend = _select_capture_asr_backend(skip_sherpa=skip_sherpa)
     ensure_backend_licence(backend)
     return backend
 
@@ -5154,9 +5398,13 @@ def _select_capture_asr_backend(*, skip_sherpa: bool) -> ASRBackend:
         rocm_pick = _rocm_capture_gpu_pick()
         rocm_pytorch = rocm_pick is not None
         pytorch_model = rocm_pick or _rocm_capture_pytorch_model()
+        # So are the Whisper models it could run: installing, removing or
+        # choosing one changes the pick. The key holds what is usable, not the
+        # pick itself, because that needs the engine availability probes and one
+        # of them starts a child process: a warm hit must not pay for it.
         auto_key = (
             f"auto:parakeet={int(prefer_parakeet)};rocm-pytorch={int(rocm_pytorch)}"
-            f";pytorch={pytorch_model if _rocm_torch() else ''}"
+            f";pytorch={pytorch_model if _rocm_torch() else ''};whisper={_whisper_models_key()}"
         )
         if (_capture_backend is not None and _capture_backend_key == auto_key
                 and getattr(_capture_backend, "id", None) not in _DEEP_IMPORT_BROKEN):
@@ -5167,22 +5415,30 @@ def _select_capture_asr_backend(*, skip_sherpa: bool) -> ASRBackend:
             _capture_backend_key = auto_key
             return _capture_backend
 
-        # Prefer MLX Turbo on Apple Silicon
-        ok, _ = MLXWhisperBackend.is_available()
-        if ok:
-            _capture_backend = MLXWhisperBackend(model_name=_MLX_MODEL_TURBO)
+        whisper_pick = None
+        if MLXWhisperBackend.is_available()[0]:
+            whisper_pick = _capture_whisper_pick("mlx-whisper")
+        elif not rocm_pytorch and FasterWhisperBackend.is_available()[0]:
+            whisper_pick = _capture_whisper_pick("faster-whisper")
+        # MLX Turbo on Apple Silicon, faster-whisper (CPU int8 without a CUDA
+        # GPU) elsewhere, or the Whisper model installed in place of either.
+        if whisper_pick is not None:
+            cls = MLXWhisperBackend if whisper_pick[0] == "mlx-whisper" else FasterWhisperBackend
+            # Installing a model that does not change the pick keeps the warm one.
+            if not (type(_capture_backend) is cls
+                    and getattr(_capture_backend, "_model_name", None) == whisper_pick[1]
+                    and _capture_backend.id not in _DEEP_IMPORT_BROKEN):
+                _capture_backend = cls(model_name=whisper_pick[1])
             _capture_backend_key = auto_key
             return _capture_backend
 
-        # Fall back to faster-whisper (CPU int8 on non-Apple)
-        #
-        # …except on a ROCm/HIP torch host, where stock CTranslate2 is the
+        # No Whisper pick on a ROCm/HIP torch host, where stock CTranslate2 is the
         # CUDA-only wheel (#1529): faster-whisper would silently transcribe on
         # the CPU while the HIP GPU sat idle (#4317). _auto_detect() already
         # prefers the torch-native pipeline on exactly this host, so the capture
         # picker agrees with it instead of contradicting it. NVIDIA (CTranslate2
         # owns the GPU), the qualified Windows HIP CT2 and plain CPU hosts all
-        # keep the fallback below: _ctranslate2_cuda_ok() is True on the first
+        # keep the pick above: _ctranslate2_cuda_ok() is True on the first
         # two, and _rocm_torch() is False on the third.
         #
         # Gated on the weights already being on disk, exactly like the parakeet
@@ -5194,12 +5450,6 @@ def _select_capture_asr_backend(*, skip_sherpa: bool) -> ASRBackend:
         # pytorch-whisper's default repo is deliberately not CTA-coverable.
         if rocm_pytorch:
             _capture_backend = PyTorchWhisperBackend(model_name=pytorch_model)
-            _capture_backend_key = auto_key
-            return _capture_backend
-
-        ok, _ = FasterWhisperBackend.is_available()
-        if ok:
-            _capture_backend = FasterWhisperBackend()
             _capture_backend_key = auto_key
             return _capture_backend
 
@@ -5489,6 +5739,10 @@ _OPTIONAL_LOCAL_ASR = {"moonshine", "funasr", "nemo-parakeet"}
 
 
 def _manual_asr_missing(bid):
+    if bid == "moonshine" and (repo := _offline_asr_repo(bid)):
+        recommended = _recommended_asr_model("offline", repo)
+        if recommended and recommended.get("repo_id") == repo:
+            return {"error": ASR_MODEL_MISSING, "missing_repo_id": repo, "recommended": recommended}
     return {"error": ASR_MODEL_MISSING, "missing_repo_id": bid,
             "reason": "manual_install", "recommended": None}
 
@@ -5548,25 +5802,8 @@ def _bind_installed_asr(backend):
                                        ("tokenizer.json", "vocab.txt", "tokenizer.model")):
                                 return False
         elif backend.id == "moonshine":
-            import importlib.util
-            if importlib.util.find_spec("moonshine_onnx") is None:
+            if not (_moonshine_folder(name) or _moonshine_onnx_folder(name)):
                 return False
-            directory = Path(name)
-            if directory.name not in ("base", "tiny"):
-                return False
-            if not directory.is_absolute():
-                from huggingface_hub import try_to_load_from_cache
-                encoder = try_to_load_from_cache(
-                    "UsefulSensors/moonshine",
-                    f"onnx/merged/{directory.name}/float/encoder_model.onnx",
-                )
-                if not isinstance(encoder, str):
-                    return False
-                directory = Path(encoder).parent
-            if not all(present(directory / file) for file in
-                       ("encoder_model.onnx", "decoder_model_merged.onnx")):
-                return False
-            backend._offline_directory = str(directory)
         elif backend.id == "nemo-parakeet":
             archive = Path(name)
             if not archive.is_absolute():
@@ -5589,16 +5826,16 @@ def _bind_installed_asr(backend):
 def _offline_asr_repo(backend_id: str | None = None) -> str | None:
     """The HF repo the active *offline* (dub/batch) ASR backend would download
     on first load, or None when the selection can't be preflighted (FunASR /
-    NeMo / Moonshine / OpenAI-compat are explicit opt-ins — stay out of the
+    NeMo / OpenAI-compat are explicit opt-ins — stay out of the
     way there). ``backend_id`` pins the check to a specific backend — the
     fallback loop in :func:`load_active_asr_backend` passes the candidate it
     is actually about to load, which can differ from ``active_backend_id()``
     when a preloaded ``asr_pipe`` steers selection (Greptile review, #1198)."""
     bid = backend_id or active_backend_id()
     if bid == "whisperx":
-        return _configured_fw_source(os.environ.get("ASR_MODEL_WHISPERX", "large-v3"))
+        return _configured_fw_source(_load_model_id(bid))
     if bid == "faster-whisper":
-        return _configured_fw_source(faster_whisper_model_id())
+        return _configured_fw_source(_load_model_id(bid))
     if bid == "faster-whisper-isolated":
         # Mirror the sidecar's own resolution (_asr_sidecar/main.py):
         # ASR_MODEL_FW is a sidecar-only override, otherwise the shared
@@ -5610,7 +5847,7 @@ def _offline_asr_repo(backend_id: str | None = None) -> str | None:
             or _FASTER_WHISPER_DEFAULT
         )
     if bid == "mlx-whisper":
-        return mlx_whisper_model_id()
+        return _load_model_id(bid)
     if bid == "parakeet-mlx":
         return os.environ.get("ASR_MODEL_PARAKEET_MLX", _PARAKEET_MLX_DEFAULT)
     if bid == "sherpa-onnx-asr":
@@ -5625,6 +5862,11 @@ def _offline_asr_repo(backend_id: str | None = None) -> str | None:
             return None
     if bid == "pytorch-whisper":
         return os.environ.get("OMNIVOICE_PYTORCH_ASR_MODEL", _PYTORCH_ASR_DEFAULT)
+    if bid == "moonshine":
+        name = os.environ.get("ASR_MODEL_MOONSHINE") or "moonshine/base"
+        # Nothing to download for a folder of the user's own, or while an ONNX
+        # setup of theirs does the work.
+        return None if _moonshine_onnx_folder(name) else _licence_repo(name)
     if bid == "cohere-transcribe":
         # Same resolution the backend hands its sidecar (extra_spawn_env),
         # so the preflight can never name a repo the child will not load.
@@ -5652,7 +5894,7 @@ def _capture_whisper_repo() -> str | None:
         return os.environ.get("ASR_MODEL_PARAKEET_MLX", _PARAKEET_MLX_DEFAULT)
     ok, _ = MLXWhisperBackend.is_available()
     if ok:
-        return _MLX_MODEL_TURBO
+        return _capture_whisper_pick("mlx-whisper")[1]
     # Mirrors the picker's ROCm/HIP step: stock CTranslate2 has no GPU path
     # there (#1529), so the preflight must name the torch-native repo the
     # picker will actually load (#4317) instead of the CTranslate2 one.
@@ -5666,7 +5908,7 @@ def _capture_whisper_repo() -> str | None:
         # resolve but our alias table doesn't know) yields None here — FAIL
         # OPEN rather than coerce to the default repo and demand a download
         # of a model the user never picked.
-        return _configured_fw_source(faster_whisper_model_id())
+        return _configured_fw_source(_capture_whisper_pick("faster-whisper")[1])
     # Last resort: on a ROCm host the picker's PyTorch fallback loads the ROCm
     # checkpoint, so the preflight has to name that one instead of the default.
     if _rocm_torch():

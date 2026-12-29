@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -72,16 +72,19 @@ it.each([false, true])('never publishes an incomplete runtime wheel after a resp
   const data = Buffer.from('verified-runtime-wheel');
   const controller = new AbortController();
   const reset = new Error('response interrupted');
-  const get = ((_url: unknown, options: { signal: AbortSignal }, callback: (body: PassThrough) => void) => {
+  let requests = 0;
+  const get = ((_url: unknown, options: { headers: { Range: string }; signal: AbortSignal }, callback: (body: PassThrough) => void) => {
+    const start = Number(/bytes=(\d+)-/.exec(options.headers.Range)![1]);
+    const first = (requests += 1) === 1;
     const response = Object.assign(new PassThrough(), {
       statusCode: 206,
-      headers: { 'content-range': `bytes 0-${data.length - 1}/${data.length}` },
+      headers: { 'content-range': `bytes ${start}-${data.length - 1}/${data.length}` },
       setTimeout: () => undefined,
     });
     options.signal.addEventListener('abort', () => response.destroy(options.signal.reason), { once: true });
     setImmediate(() => {
       callback(response);
-      response.write(data.subarray(0, 3));
+      if (first) response.write(data.subarray(0, 3));
       setImmediate(() => {
         if (cancel) controller.abort(reset);
         else response.destroy(reset);
@@ -297,6 +300,36 @@ it('fails the last source when it also trickles below the floor (#4712)', async 
   }
 }, 5_000);
 
+it('stays with the fastest source when the line itself is slow', async () => {
+  useTransferClock();
+  const root = await mkdtemp(join(tmpdir(), 'voice-wheel-slow-line-'));
+  try {
+    const data = Buffer.from(Array.from({ length: 64 * 1024 }, (_, index) => index % 251));
+    const [faster, slower] = [pacedTransport(data, 200, 10), pacedTransport(data, 100, 10)];
+    const switches: string[] = [];
+    // 20 and 10 KB/s: both below the 50 KB/s limit, both far from dead.
+    await downloadSegmented(join(root, 'torch.whl'), {
+      urls: ['https://files.pythonhosted.org/torch.whl', 'https://mirrors.aliyun.com/torch.whl'],
+      sha256: createHash('sha256').update(data).digest('hex'),
+      size: data.length,
+      connections: 1,
+      chunkBytes: 16 * 1024,
+      transport: (url, start, end, signal) =>
+        (url.includes('aliyun') ? slower : faster)(url, start, end, signal),
+      signal: new AbortController().signal,
+      retryDelayMs: 0,
+      stallMs: 10_000,
+      slowWindowMs: 250,
+      minBytesPerSecond: 50 * 1024,
+      onSourceSwitch: (_from, to) => switches.push(to),
+    });
+    expect((await readFile(join(root, 'torch.whl'))).equals(data)).toBe(true);
+    expect(switches).toEqual(['mirrors.aliyun.com', 'files.pythonhosted.org']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 10_000);
+
 it('aborts peers still trickling from a source an HTTP error abandoned (#4712)', async () => {
   const root = await mkdtemp(join(tmpdir(), 'voice-wheel-429-'));
   try {
@@ -331,3 +364,89 @@ it('aborts peers still trickling from a source an HTTP error abandoned (#4712)',
     await rm(root, { recursive: true, force: true });
   }
 }, 5_000);
+
+/** A server whose issuer is only known once the request brings `company`. */
+function interceptedGet(code = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY') {
+  const seen: Array<string[] | undefined> = [];
+  const get = ((
+    _url: unknown,
+    options: { ca?: string[]; agent: { connectOpts?: { ca?: string[] } } },
+    callback: (body: unknown) => void,
+  ) => {
+    seen.push(options.ca);
+    // A proxy reached over HTTPS brings the same certificate as the server behind it.
+    expect(options.agent.connectOpts?.ca).toEqual(options.ca);
+    const request = Object.assign(new EventEmitter(), { setTimeout: () => undefined });
+    setImmediate(() => {
+      if (!options.ca?.includes('company')) {
+        request.emit('error', Object.assign(new Error('refused'), { code }));
+        return;
+      }
+      const response = Object.assign(new PassThrough(), {
+        statusCode: 206,
+        headers: { 'content-range': 'bytes 0-0/1000' },
+        setTimeout: () => undefined,
+      });
+      callback(response);
+      response.end('a');
+    });
+    return request;
+  }) as unknown as typeof httpsGet;
+  return { get, seen };
+}
+
+it('trusts the certificates of this computer when the issuer is unknown', async () => {
+  const { get, seen } = interceptedGet();
+  const lookup = vi.fn(() => ['built-in', 'company']);
+  const { probeSize, close } = httpsRangeTransport({}, get, lookup);
+  try {
+    const signal = new AbortController().signal;
+    const url = 'https://files.pythonhosted.org/runtime.whl';
+    // Connections that failed side by side all recover, and later ones start with it.
+    expect(await Promise.all([probeSize(url, signal), probeSize(url, signal)])).toEqual([
+      1000, 1000,
+    ]);
+    expect(await probeSize(url, signal)).toBe(1000);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(seen.map(Boolean)).toEqual([false, false, true, true, true]);
+  } finally {
+    close();
+  }
+});
+
+it.each(['UV_SYSTEM_CERTS', 'UV_NATIVE_TLS'])(
+  'respects %s=0 the app was started with',
+  async (name) => {
+    vi.stubEnv(name, '0');
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const { get, seen } = interceptedGet();
+    const { probeSize, close } = httpsRangeTransport({}, get, () => ['company']);
+    try {
+      await expect(
+        probeSize('https://files.pythonhosted.org/runtime.whl', new AbortController().signal),
+      ).rejects.toThrow('refused');
+      expect(seen).toEqual([undefined]);
+    } finally {
+      close();
+    }
+  },
+);
+
+it.each([
+  ['the certificate is wrong in another way', {}, 'CERT_HAS_EXPIRED', ['company']],
+  ['the user turned system certificates off', { UV_SYSTEM_CERTS: '0' }, undefined, ['company']],
+  ['the user turned it off by its older name', { UV_NATIVE_TLS: 'false' }, undefined, ['company']],
+  ['the computer does not know the issuer either', {}, undefined, ['other']],
+  ['the computer has no certificates of its own', {}, undefined, undefined],
+])('still refuses the server when %s', async (_reason, env, code, certificates) => {
+  const { get, seen } = interceptedGet(code);
+  const { probeSize, close } = httpsRangeTransport(env, get, () => certificates);
+  try {
+    await expect(
+      probeSize('https://files.pythonhosted.org/runtime.whl', new AbortController().signal),
+    ).rejects.toThrow('refused');
+    expect(seen.length).toBeLessThanOrEqual(2);
+  } finally {
+    close();
+  }
+});

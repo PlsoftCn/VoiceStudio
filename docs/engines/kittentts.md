@@ -5,6 +5,10 @@ ONNX model with 8 preset voices that runs realtime on any CPU — no torch, no
 CUDA, no GPU of any kind. Use it when you just need quick English narration
 (voiceovers, demo reads, short phrases) with no reference sample.
 
+First-run setup offers it as the small starter voice (**Get the small voice**), so you can try
+VoiceStudio before the main voice model has downloaded. Once that model has downloaded, VoiceStudio
+switches to it. If you pick KittenTTS when the main model is already installed, your choice stays.
+
 ## When to pick it
 
 - English-only content where speed and a tiny install matter more than
@@ -28,13 +32,23 @@ Then select the engine via **Model Catalogue** (TTS tab → **Use**) or
 Eight preset voices, four male/female pairs:
 
 ```text
-expr-voice-2-m  expr-voice-2-f   (default: expr-voice-2-f)
-expr-voice-3-m  expr-voice-3-f
-expr-voice-4-m  expr-voice-4-f
-expr-voice-5-m  expr-voice-5-f
+expr-voice-2-m  Jasper    expr-voice-2-f  Bella   (default: expr-voice-2-f)
+expr-voice-3-m  Bruno     expr-voice-3-f  Luna
+expr-voice-4-m  Hugo      expr-voice-4-f  Rosie
+expr-voice-5-m  Leo       expr-voice-5-f  Kiki
 ```
 
-An unknown voice id logs an info message and falls back to the default.
+The app's main voice picker shows the names. Requests use the IDs.
+
+The app and the speech API refuse any other name with a message that lists
+these eight.
+
+The speech API ignores upper and lower case in these names. It also accepts the
+name of a saved voice, `default` and OpenAI's own voice names (such as `alloy`);
+all of those speak in the default voice, because this engine cannot clone.
+When several saved voices share the name, the request is refused with HTTP 409
+and `ambiguous_voice`; send the voice's ID instead.
+`preset_voice` on `/generate` accepts only the listed names.
 
 ## Model selection
 

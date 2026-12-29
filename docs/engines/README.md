@@ -127,7 +127,7 @@ reaction tags are separate from VoiceStudio's shared Generate markup.
 
 | Engine | Guide | Runs on | Enabled by |
 |---|---|---|---|
-| MOSS-SoundEffect v2.0 | [moss-soundeffect](moss-soundeffect.md) | CUDA (NVIDIA) only | Install button on Tools → Sound effects (desktop and web only; Apache-2.0) |
+| MOSS-SoundEffect v2.0 | [moss-soundeffect](moss-soundeffect.md) | CUDA (NVIDIA), or Apple Silicon with 16 GB of memory (MLX) | Install button on Tools → Sound effects (desktop and web only; Apache-2.0) |
 
 ### Reference clip length
 
@@ -171,11 +171,19 @@ an engine runs in its own environment.
 | whisper.cpp | [whisper-cpp](whisper-cpp.md) | CPU · Vulkan · CUDA · Metal | AMD GPUs, native CLI | your own `whisper-cli` + GGML model |
 | Parakeet TDT (NeMo) | [nemo-parakeet](nemo-parakeet.md) | CUDA · CPU | 25 languages, fast CPU | separate venv (never the app's) |
 | Parakeet TDT (MLX) | [parakeet-mlx](parakeet-mlx.md) | Apple Silicon | dictation, 25 EU languages | default on mac-ARM source installs |
-| Moonshine | [moonshine](moonshine.md) | CPU | edge/low-power, no timestamps | `pip install` (see guide) |
+| Moonshine | [moonshine](moonshine.md) | CPU | edge/low-power, no timestamps | included; install its model |
 | FunASR (SenseVoice) | [funasr](funasr.md) | CUDA · CPU | 50+ languages, inline diarization | `pip install funasr` |
 | Cohere Transcribe 2 (Nano) | [cohere-transcribe-nano](cohere-transcribe-nano.md) | CUDA · MPS · CPU | fast multilingual transcription off Apple Silicon, word timestamps | one-click sidecar install + model download |
 | Sherpa-ONNX dictation | [sherpa-onnx-asr](sherpa-onnx-asr.md) | CPU | live streaming dictation | curated model download |
 | OpenAI-compatible (local or remote) | [openai-compatible-asr](openai-compatible-asr.md) | network | a configured endpoint; loopback stays local | Model Catalogue |
+
+While you have not chosen a speech-to-text engine, VoiceStudio picks one for your
+hardware. If that engine's default Whisper model is not installed but another
+multilingual Whisper model is, it uses the strongest one installed instead of
+asking for a download, for transcription, dubbing and dictation. Models limited
+to some languages (Distil-Whisper, Parakeet, Moonshine) are not used this way:
+select them yourself. An engine or model you chose is never swapped. AMD GPUs
+that use PyTorch Whisper keep that engine and its own model.
 
 Speaker diarization is not an engine registry of its own — the dub pipeline
 uses pyannote (HF-gated; see [diarization](../features/diarization.md)) and
